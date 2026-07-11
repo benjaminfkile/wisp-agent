@@ -40,18 +40,13 @@ type shellStream struct {
 	logger *slog.Logger
 	onDone func() // removes the stream from the bridge map (called once)
 
-	// send window (stdout direction), guarded by mu + signalled via cond.
-	mu         sync.Mutex
-	cond       *sync.Cond
-	sendWindow int64
-	maxWindow  int64
-	closed     bool
+	// send window (stdout direction) — the per-stream credit flow control, shared
+	// with the streaming-exec bridge (§9).
+	*flowWindow
 
 	// stdin plumbing: HandleBinary enqueues chunks; stdinPump drains them into
 	// the wisp shell and grants credit.
 	stdin chan []byte
-	// done is closed when the stream is torn down.
-	done chan struct{}
 
 	// pending stdin credit accumulated between flushes (batched).
 	creditMu      sync.Mutex
@@ -61,22 +56,15 @@ type shellStream struct {
 }
 
 func newShellStream(sid uint32, shell *wisp.ShellConn, sender FrameSender, initialWindow int64, logger *slog.Logger, onDone func()) *shellStream {
-	if initialWindow <= 0 {
-		initialWindow = defaultInitialWindow
-	}
-	s := &shellStream{
+	return &shellStream{
 		sid:        sid,
 		shell:      shell,
 		sender:     sender,
 		logger:     logger,
 		onDone:     onDone,
-		sendWindow: initialWindow,
-		maxWindow:  initialWindow,
+		flowWindow: newFlowWindow(initialWindow),
 		stdin:      make(chan []byte, shellStdinQueue),
-		done:       make(chan struct{}),
 	}
-	s.cond = sync.NewCond(&s.mu)
-	return s
 }
 
 // start launches the two pumps for the stream.
@@ -130,44 +118,17 @@ func (s *shellStream) sendStdout(data []byte) error {
 // bytes (capped by the window and MaxPayload) and returns the amount reserved. It
 // returns 0 if the stream is closed while waiting.
 func (s *shellStream) acquireWindow(want int) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for s.sendWindow <= 0 && !s.closed {
-		s.cond.Wait()
-	}
-	if s.closed {
-		return 0
-	}
-	n := int64(want)
-	if n > s.sendWindow {
-		n = s.sendWindow
-	}
-	if n > tunnel.MaxPayload {
-		n = tunnel.MaxPayload
-	}
-	s.sendWindow -= n
-	return int(n)
+	return s.acquire(want)
 }
 
 // addCredit replenishes the send window from a stream.credit. An over-grant that
 // would push the window past its maximum means Wisper granted credit for bytes it
 // never received: a flow violation, which closes the stream.
 func (s *shellStream) addCredit(bytes int) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	s.sendWindow += int64(bytes)
-	over := s.sendWindow > s.maxWindow
-	s.mu.Unlock()
-
-	if over {
+	if s.credit(bytes) {
 		s.logger.Warn("shell stream credit over-grant", "sid", s.sid)
 		s.closeWithReason("flow_violation")
-		return
 	}
-	s.cond.Broadcast()
 }
 
 // enqueueStdin routes an inbound stdin chunk to the stdin pump. The chunk is
@@ -177,10 +138,7 @@ func (s *shellStream) addCredit(bytes int) {
 func (s *shellStream) enqueueStdin(data []byte) {
 	buf := make([]byte, len(data))
 	copy(buf, data)
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
+	if s.isClosed() {
 		return
 	}
 	select {
@@ -234,19 +192,12 @@ func (s *shellStream) flushCredit() {
 	}
 }
 
-// doneCh returns a channel closed when the stream is torn down.
-func (s *shellStream) doneCh() <-chan struct{} { return s.done }
-
 // closeWithReason tears the stream down exactly once: it marks the stream closed,
 // wakes any waiter on the send window, closes the wisp shell WS, removes the
 // stream from the bridge map, and reports stream.closed{reason} to Wisper.
 func (s *shellStream) closeWithReason(reason string) {
 	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		close(s.done)
-		s.mu.Unlock()
-		s.cond.Broadcast()
+		s.markClosed()
 
 		_ = s.shell.Close()
 		if s.onDone != nil {
@@ -321,28 +272,38 @@ func (b *Bridge) handleShellResize(msg tunnel.ShellResize) {
 		"sid", msg.Sid, "cols", msg.Cols, "rows", msg.Rows)
 }
 
-// handleStreamCredit replenishes a stream's send window.
+// handleStreamCredit replenishes a stream's send window. A sid is either a shell
+// or a streaming-exec stream (Wisper allocates them from one space).
 func (b *Bridge) handleStreamCredit(msg tunnel.StreamCredit) {
 	b.mu.Lock()
-	s, ok := b.shells[msg.Sid]
+	sh := b.shells[msg.Sid]
+	ex := b.execs[msg.Sid]
 	b.mu.Unlock()
-	if !ok {
+	switch {
+	case sh != nil:
+		sh.addCredit(msg.Bytes)
+	case ex != nil:
+		ex.addCredit(msg.Bytes)
+	default:
 		b.logger.Debug("stream.credit for unknown sid", "sid", msg.Sid)
-		return
 	}
-	s.addCredit(msg.Bytes)
 }
 
-// handleStreamClose tears a stream down at Wisper's request.
+// handleStreamClose tears a stream down at Wisper's request. It resolves the sid
+// against both the shell and streaming-exec maps.
 func (b *Bridge) handleStreamClose(sid uint32) {
 	b.mu.Lock()
-	s, ok := b.shells[sid]
+	sh := b.shells[sid]
+	ex := b.execs[sid]
 	b.mu.Unlock()
-	if !ok {
+	switch {
+	case sh != nil:
+		sh.closeWithReason("closed")
+	case ex != nil:
+		ex.closeByPeer()
+	default:
 		b.logger.Debug("stream.close for unknown sid", "sid", sid)
-		return
 	}
-	s.closeWithReason("closed")
 }
 
 // routeStdin delivers an inbound stdin binary frame to its owning stream.
