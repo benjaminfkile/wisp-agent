@@ -41,8 +41,16 @@ func (s *captureSender) SendControl(v any) error {
 
 func (s *captureSender) SendBinary(f tunnel.BinaryFrame) error {
 	s.mu.Lock()
+	// Copy the payload: the sender's caller may reuse the underlying buffer.
+	data := make([]byte, len(f.Data))
+	copy(data, f.Data)
+	f.Data = data
 	s.binary = append(s.binary, f)
 	s.mu.Unlock()
+	select {
+	case s.ch <- struct{}{}:
+	default:
+	}
 	return nil
 }
 

@@ -49,6 +49,11 @@ type Bridge struct {
 
 	mu     sync.Mutex
 	leases map[string]*leaseState
+	// shells maps a stream sid to its live interactive-shell stream.
+	shells map[uint32]*shellStream
+	// initialWindowBytes is the per-stream send window from the hello.ack (§9);
+	// 0 means "use the default".
+	initialWindowBytes int
 
 	senderMu sync.Mutex
 	sender   FrameSender
@@ -62,6 +67,7 @@ func NewBridge(_ config.Config, wispClient *wisp.Client, logger *slog.Logger) *B
 		wisp:         wispClient,
 		logger:       logger,
 		leases:       make(map[string]*leaseState),
+		shells:       make(map[uint32]*shellStream),
 		pollInterval: leasePollInterval,
 	}
 }
@@ -106,16 +112,45 @@ func (b *Bridge) HandleControl(sender FrameSender, env tunnel.Envelope, raw []by
 			return
 		}
 		go b.handleLeaseRelease(sender, msg)
+	case tunnel.TypeShellOpen:
+		var msg tunnel.ShellOpen
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			b.logger.Warn("drop malformed shell.open", "error", err)
+			return
+		}
+		go b.handleShellOpen(sender, msg)
+	case tunnel.TypeShellResize:
+		var msg tunnel.ShellResize
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			b.logger.Warn("drop malformed shell.resize", "error", err)
+			return
+		}
+		b.handleShellResize(msg)
+	case tunnel.TypeStreamCredit:
+		var msg tunnel.StreamCredit
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			b.logger.Warn("drop malformed stream.credit", "error", err)
+			return
+		}
+		b.handleStreamCredit(msg)
+	case tunnel.TypeStreamClose:
+		// stream.close carries only the sid (on the envelope).
+		b.handleStreamClose(env.Sid)
 	default:
-		// shell.open / stream.* land here; interactive + streaming is Task 6.
+		// Streaming exec (exec.open/exit) is a later task.
 		b.logger.Debug("unhandled control frame", "t", env.Type, "rid", env.Rid, "sid", env.Sid)
 	}
 }
 
-// HandleBinary logs and drops: binary stream frames (PTY/exec I/O) are Task 6.
+// HandleBinary routes an inbound binary stream frame. Channel 0 (stdin) carries
+// PTY input for an interactive shell; it is routed to the owning stream by sid.
+// Other channels (exec I/O) are not handled yet.
 func (b *Bridge) HandleBinary(_ FrameSender, frame tunnel.BinaryFrame) {
-	b.logger.Debug("unhandled binary frame (streaming is Task 6)",
-		"channel", frame.Channel, "sid", frame.Sid, "bytes", len(frame.Data))
+	if frame.Channel == tunnel.ChannelStdin {
+		b.routeStdin(frame)
+		return
+	}
+	b.logger.Debug("unhandled binary frame", "channel", frame.Channel, "sid", frame.Sid, "bytes", len(frame.Data))
 }
 
 func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {

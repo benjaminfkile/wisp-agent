@@ -63,6 +63,12 @@ type senderSetter interface {
 	SetSender(FrameSender)
 }
 
+// windowSetter is the optional interface a FrameHandler implements to learn the
+// per-stream send window negotiated in the hello.ack (docs/TUNNEL.md §9).
+type windowSetter interface {
+	SetInitialWindow(bytes int)
+}
+
 // Option customizes an Agent at construction.
 type Option func(*Agent)
 
@@ -172,6 +178,10 @@ func (a *Agent) runOnce(ctx context.Context) (handshaked bool, err error) {
 	if s, ok := a.handler.(senderSetter); ok {
 		s.SetSender(c)
 		defer s.SetSender(nil)
+	}
+	// Adopt the negotiated per-stream send window for shell/stream flow control.
+	if w, ok := a.handler.(windowSetter); ok {
+		w.SetInitialWindow(ack.InitialWindowBytes)
 	}
 
 	pingInterval := a.cfg.PingInterval
