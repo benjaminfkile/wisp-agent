@@ -51,6 +51,8 @@ type Bridge struct {
 	leases map[string]*leaseState
 	// shells maps a stream sid to its live interactive-shell stream.
 	shells map[uint32]*shellStream
+	// execs maps a stream sid to its live streaming-exec stream.
+	execs map[uint32]*execStream
 	// initialWindowBytes is the per-stream send window from the hello.ack (§9);
 	// 0 means "use the default".
 	initialWindowBytes int
@@ -68,6 +70,7 @@ func NewBridge(_ config.Config, wispClient *wisp.Client, logger *slog.Logger) *B
 		logger:       logger,
 		leases:       make(map[string]*leaseState),
 		shells:       make(map[uint32]*shellStream),
+		execs:        make(map[uint32]*execStream),
 		pollInterval: leasePollInterval,
 	}
 }
@@ -105,6 +108,13 @@ func (b *Bridge) HandleControl(sender FrameSender, env tunnel.Envelope, raw []by
 			return
 		}
 		go b.handleExecRun(sender, msg)
+	case tunnel.TypeExecOpen:
+		var msg tunnel.ExecOpen
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			b.logger.Warn("drop malformed exec.open", "error", err)
+			return
+		}
+		go b.handleExecOpen(sender, msg)
 	case tunnel.TypeLeaseRelease:
 		var msg tunnel.LeaseRelease
 		if err := json.Unmarshal(raw, &msg); err != nil {
@@ -137,7 +147,6 @@ func (b *Bridge) HandleControl(sender FrameSender, env tunnel.Envelope, raw []by
 		// stream.close carries only the sid (on the envelope).
 		b.handleStreamClose(env.Sid)
 	default:
-		// Streaming exec (exec.open/exit) is a later task.
 		b.logger.Debug("unhandled control frame", "t", env.Type, "rid", env.Rid, "sid", env.Sid)
 	}
 }
