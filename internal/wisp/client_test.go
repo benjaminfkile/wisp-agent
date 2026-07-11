@@ -61,7 +61,7 @@ func TestExecUsesContractToken(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, "app-token", srv.Client())
-	resp, err := c.Exec(context.Background(), "c1", "ct1", []string{"echo", "hi"})
+	resp, err := c.Exec(context.Background(), "c1", "ct1", "echo hi")
 	if err != nil {
 		t.Fatalf("Exec: %v", err)
 	}
@@ -74,7 +74,7 @@ func TestExecUsesContractToken(t *testing.T) {
 	if gotPath != "/contracts/c1/exec" {
 		t.Fatalf("path = %q", gotPath)
 	}
-	if !contains(gotBody, `"command":["echo","hi"]`) {
+	if !contains(gotBody, `"command":"echo hi"`) {
 		t.Fatalf("body = %q", gotBody)
 	}
 }

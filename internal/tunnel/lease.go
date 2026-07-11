@@ -26,11 +26,14 @@ type LeaseCreate struct {
 	Userdata   string         `json:"userdata"`
 }
 
-// ExecRun (Wisper → agent) runs a single synchronous command in a lease.
+// ExecRun (Wisper → agent) runs a single synchronous command in a lease. The
+// C# tunnel server (authoritative) sends command as a single shell command line
+// string, exactly what the wisp broker's exec endpoint takes as
+// {"command": "..."} — not a []string.
 type ExecRun struct {
 	Envelope
-	LeaseID string   `json:"leaseId"`
-	Command []string `json:"command"`
+	LeaseID string `json:"leaseId"`
+	Command string `json:"command"`
 }
 
 // LeaseRelease (Wisper → agent) tears a lease down.

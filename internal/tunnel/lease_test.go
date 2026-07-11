@@ -39,9 +39,9 @@ func TestLeaseExecJSONKeys(t *testing.T) {
 			v: ExecRun{
 				Envelope: Envelope{Type: TypeExecRun, Rid: 2},
 				LeaseID:  "l1",
-				Command:  []string{"echo", "hi"},
+				Command:  "echo hi",
 			},
-			want: []string{`"t":"exec.run"`, `"leaseId":"l1"`, `"command":["echo","hi"]`},
+			want: []string{`"t":"exec.run"`, `"leaseId":"l1"`, `"command":"echo hi"`},
 		},
 		{
 			name: "lease.release",

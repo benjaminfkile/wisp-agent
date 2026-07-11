@@ -132,6 +132,41 @@ func TestHostHeartbeatLoadOmitempty(t *testing.T) {
 	}
 }
 
+// TestExecRunCommandIsString is a regression guard for the wire mismatch caught
+// by cross-repo integration: the C# tunnel server sends exec.run's command as a
+// single JSON string (a shell command line), not a []string. Unmarshaling the
+// exact frame the server emits must populate Command as that one string, and a
+// round-trip must re-emit "command" as a JSON string (not an array).
+func TestExecRunCommandIsString(t *testing.T) {
+	const wire = `{"t":"exec.run","rid":7,"leaseId":"lease_x","command":"echo hi; whoami"}`
+
+	var run ExecRun
+	if err := json.Unmarshal([]byte(wire), &run); err != nil {
+		t.Fatalf("unmarshal exec.run: %v", err)
+	}
+	if run.Type != TypeExecRun {
+		t.Fatalf("type = %q, want %q", run.Type, TypeExecRun)
+	}
+	if run.Rid != 7 || run.LeaseID != "lease_x" {
+		t.Fatalf("envelope/leaseId lost: %+v", run)
+	}
+	if run.Command != "echo hi; whoami" {
+		t.Fatalf("command = %q, want single string %q", run.Command, "echo hi; whoami")
+	}
+
+	b, err := json.Marshal(run)
+	if err != nil {
+		t.Fatalf("marshal exec.run: %v", err)
+	}
+	s := string(b)
+	if !strings.Contains(s, `"command":"echo hi; whoami"`) {
+		t.Errorf("command must marshal as a JSON string: %s", s)
+	}
+	if strings.Contains(s, `"command":[`) {
+		t.Errorf("command must not marshal as a JSON array: %s", s)
+	}
+}
+
 func TestErrorFrameOmitsZeroRidSid(t *testing.T) {
 	b, err := json.Marshal(NewError("bad_request", "nope"))
 	if err != nil {
