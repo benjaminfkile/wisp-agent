@@ -1,0 +1,157 @@
+package tunnel
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// TestHelloJSONKeys guards the exact wire keys against drift from the C# server.
+// Note the intentional mixed casing: camelCase at the top level, snake_case
+// inside capability.limits.
+func TestHelloJSONKeys(t *testing.T) {
+	h := NewHello("0.1.0-dev", "unknown",
+		Capability{
+			Images:  []string{"ubuntu:24.04"},
+			Default: "ubuntu:24.04",
+			Limits: CapabilityLimits{
+				MaxTTLSeconds: 3600,
+				MaxCPUs:       2,
+				MaxMemoryMB:   2048,
+				PidsLimit:     512,
+				Networks:      []string{"none"},
+			},
+		},
+		Capacity{MaxLeases: 10, MaxStreams: 64},
+	)
+
+	b, err := json.Marshal(h)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	s := string(b)
+
+	wantKeys := []string{
+		`"t":"hello"`,
+		`"proto":`,
+		`"agentVersion":`,
+		`"wispVersion":`,
+		`"capability":`,
+		`"images":`,
+		`"default":`,
+		`"limits":`,
+		`"max_ttl_seconds":`,
+		`"max_cpus":`,
+		`"max_memory_mb":`,
+		`"pids_limit":`,
+		`"networks":`,
+		`"capacity":`,
+		`"maxLeases":`,
+		`"maxStreams":`,
+	}
+	for _, k := range wantKeys {
+		if !strings.Contains(s, k) {
+			t.Errorf("hello JSON missing key %s\n got: %s", k, s)
+		}
+	}
+	// The snake_case block must NOT leak camelCase variants.
+	for _, bad := range []string{`"maxTtlSeconds"`, `"maxCpus"`, `"maxMemoryMb"`, `"pidsLimit"`} {
+		if strings.Contains(s, bad) {
+			t.Errorf("hello JSON contains forbidden camelCase key %s", bad)
+		}
+	}
+}
+
+func TestHelloRoundTrip(t *testing.T) {
+	in := NewHello("v1", "w1",
+		Capability{Images: []string{"a"}, Default: "a", Limits: CapabilityLimits{MaxCPUs: 1.5, Networks: []string{"none"}}},
+		Capacity{MaxLeases: 3, MaxStreams: 9},
+	)
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var out Hello
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Type != TypeHello || out.Proto != ProtocolVersion {
+		t.Fatalf("envelope/proto lost: %+v", out)
+	}
+	if out.Capability.Limits.MaxCPUs != 1.5 || out.Capacity.MaxStreams != 9 {
+		t.Fatalf("round-trip mismatch: %+v", out)
+	}
+}
+
+func TestHelloAckJSONKeys(t *testing.T) {
+	ack := NewHelloAck("sess-1", 30000, 65536, 262144, 30)
+	b, err := json.Marshal(ack)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	s := string(b)
+	for _, k := range []string{
+		`"t":"hello.ack"`, `"proto":`, `"sessionId":`, `"pingIntervalMs":`,
+		`"maxFrameBytes":`, `"initialWindowBytes":`, `"graceSeconds":`,
+	} {
+		if !strings.Contains(s, k) {
+			t.Errorf("hello.ack JSON missing key %s\n got: %s", k, s)
+		}
+	}
+}
+
+func TestHostHeartbeatLoadOmitempty(t *testing.T) {
+	// Nil load is omitted; nil leases normalizes to [].
+	hb := NewHostHeartbeat(nil, nil)
+	b, err := json.Marshal(hb)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	s := string(b)
+	if !strings.Contains(s, `"t":"host.heartbeat"`) {
+		t.Errorf("missing type: %s", s)
+	}
+	if !strings.Contains(s, `"leases":[]`) {
+		t.Errorf("nil leases should marshal to []: %s", s)
+	}
+	if strings.Contains(s, `"load"`) {
+		t.Errorf("nil load should be omitted: %s", s)
+	}
+
+	// Present load is emitted with its keys.
+	hb = NewHostHeartbeat(
+		[]LeaseStatus{{LeaseID: "l1", WispContractID: "c1", Status: "ready"}},
+		&LoadStats{CPU: 0.5, Mem: 0.25, Running: 2},
+	)
+	b, _ = json.Marshal(hb)
+	s = string(b)
+	for _, k := range []string{`"load":`, `"cpu":`, `"mem":`, `"running":`, `"leaseId":`, `"wispContractId":`, `"status":`} {
+		if !strings.Contains(s, k) {
+			t.Errorf("host.heartbeat missing key %s\n got: %s", k, s)
+		}
+	}
+}
+
+func TestErrorFrameOmitsZeroRidSid(t *testing.T) {
+	b, err := json.Marshal(NewError("bad_request", "nope"))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	s := string(b)
+	if !strings.Contains(s, `"t":"error"`) || !strings.Contains(s, `"code":"bad_request"`) || !strings.Contains(s, `"message":"nope"`) {
+		t.Errorf("error frame keys wrong: %s", s)
+	}
+	if strings.Contains(s, `"rid"`) || strings.Contains(s, `"sid"`) {
+		t.Errorf("zero rid/sid should be omitted: %s", s)
+	}
+
+	// Non-zero rid/sid appear.
+	e := NewError("stream_error", "boom")
+	e.Rid = 7
+	e.Sid = 9
+	b, _ = json.Marshal(e)
+	s = string(b)
+	if !strings.Contains(s, `"rid":7`) || !strings.Contains(s, `"sid":9`) {
+		t.Errorf("non-zero rid/sid should be present: %s", s)
+	}
+}
