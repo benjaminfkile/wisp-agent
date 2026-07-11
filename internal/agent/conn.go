@@ -54,6 +54,25 @@ func (c *conn) writeJSON(v any) error {
 	return c.ws.WriteMessage(websocket.TextMessage, b)
 }
 
+// writeBinary encodes frame and sends it as a single binary frame under the
+// write lock.
+func (c *conn) writeBinary(frame tunnel.BinaryFrame) error {
+	b, err := frame.Encode()
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := c.ws.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
+		return err
+	}
+	return c.ws.WriteMessage(websocket.BinaryMessage, b)
+}
+
+// conn implements FrameSender so handlers can reply on the current connection.
+func (c *conn) SendControl(v any) error                   { return c.writeJSON(v) }
+func (c *conn) SendBinary(frame tunnel.BinaryFrame) error { return c.writeBinary(frame) }
+
 // readHelloAck reads the first frame and requires it to be a valid hello.ack.
 func (c *conn) readHelloAck() (tunnel.HelloAck, error) {
 	if err := c.ws.SetReadDeadline(time.Now().Add(handshakeReadTimeout)); err != nil {
@@ -120,7 +139,11 @@ func (c *conn) serve(ctx context.Context, pingInterval time.Duration) error {
 				return fmt.Errorf("ping: %w", err)
 			}
 		case <-heartbeatTicker.C:
-			if err := c.writeJSON(tunnel.NewHostHeartbeat(nil, nil)); err != nil {
+			var leases []tunnel.LeaseStatus
+			if r, ok := c.handler.(leaseReporter); ok {
+				leases = r.Leases()
+			}
+			if err := c.writeJSON(tunnel.NewHostHeartbeat(leases, nil)); err != nil {
 				return fmt.Errorf("heartbeat: %w", err)
 			}
 		}
@@ -141,7 +164,7 @@ func (c *conn) readPump() error {
 				c.logger.Warn("drop malformed binary frame", "error", err)
 				continue
 			}
-			c.handler.HandleBinary(frame)
+			c.handler.HandleBinary(c, frame)
 		case websocket.TextMessage:
 			var env tunnel.Envelope
 			if err := json.Unmarshal(data, &env); err != nil {
@@ -171,7 +194,7 @@ func (c *conn) routeControl(env tunnel.Envelope, raw []byte) {
 		// Handshake/keepalive frames are not expected inbound post-handshake.
 		c.logger.Debug("ignoring unexpected control frame", "t", env.Type)
 	default:
-		c.handler.HandleControl(env, raw)
+		c.handler.HandleControl(c, env, raw)
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/benjaminfkile/wisp-agent/internal/config"
 	"github.com/benjaminfkile/wisp-agent/internal/tunnel"
 	"github.com/benjaminfkile/wisp-agent/internal/version"
+	"github.com/benjaminfkile/wisp-agent/internal/wisp"
 )
 
 // Reconnect backoff bounds (docs/TUNNEL.md §7): exponential from initialBackoff
@@ -50,6 +51,18 @@ type Agent struct {
 	onSession func(tunnel.HelloAck)
 }
 
+// backgroundPoller is the optional interface a FrameHandler implements to run
+// background work (e.g. TTL-expiry polling) for the lifetime of the run context.
+type backgroundPoller interface {
+	Poll(ctx context.Context)
+}
+
+// senderSetter is the optional interface a FrameHandler implements to receive the
+// active FrameSender when a session comes up (and nil when it ends).
+type senderSetter interface {
+	SetSender(FrameSender)
+}
+
 // Option customizes an Agent at construction.
 type Option func(*Agent)
 
@@ -70,7 +83,11 @@ func New(cfg config.Config, logger *slog.Logger, opts ...Option) *Agent {
 		opt(a)
 	}
 	if a.handler == nil {
-		a.handler = logHandler{logger: logger}
+		// Default: bridge inbound tunnel frames to the local wisp broker. wisp
+		// calls govern their own timeouts via per-call contexts, so the client
+		// itself is left untimed.
+		wispClient := wisp.NewClient(cfg.WispURL, cfg.WispToken, &http.Client{})
+		a.handler = NewBridge(cfg, wispClient, logger)
 	}
 	return a
 }
@@ -85,6 +102,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		"ping_interval", a.cfg.PingInterval.String(),
 	)
 	defer a.logger.Info("wisp-agent stopping")
+
+	// Start any background work the handler needs (e.g. the bridge's TTL-expiry
+	// poller), tied to the run context.
+	if p, ok := a.handler.(backgroundPoller); ok {
+		go p.Poll(ctx)
+	}
 
 	backoff := initialBackoff
 	for {
@@ -142,6 +165,13 @@ func (a *Agent) runOnce(ctx context.Context) (handshaked bool, err error) {
 	)
 	if a.onSession != nil {
 		a.onSession(ack)
+	}
+
+	// Give the handler the active connection so it can push unsolicited frames
+	// (e.g. the bridge's lease.ended), and clear it when the session ends.
+	if s, ok := a.handler.(senderSetter); ok {
+		s.SetSender(c)
+		defer s.SetSender(nil)
 	}
 
 	pingInterval := a.cfg.PingInterval
