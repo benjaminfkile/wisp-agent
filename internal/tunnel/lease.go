@@ -1,0 +1,141 @@
+package tunnel
+
+// Lease and synchronous-exec control messages (docs/TUNNEL.md §5). Like the
+// handshake messages these MUST serialize byte-compatibly with the Wisper (C#)
+// tunnel server: camelCase ids (leaseId, wispContractId) but snake_case for the
+// fields that mirror wisp's broker API (ttl_seconds, memory_mb, exit_code). Do
+// not "fix" the mixed casing.
+
+// LeaseResources is the per-lease resource request inside a lease.create frame.
+// The field names mirror wisp's contract resources block (snake_case).
+type LeaseResources struct {
+	CPUs     float64 `json:"cpus"`
+	MemoryMB int     `json:"memory_mb"`
+	Pids     int     `json:"pids"`
+}
+
+// LeaseCreate (Wisper → agent) asks the host to provision a lease, which the
+// bridge maps onto a wisp contract.
+type LeaseCreate struct {
+	Envelope
+	LeaseID    string         `json:"leaseId"`
+	Image      string         `json:"image"`
+	Network    string         `json:"network"`
+	Resources  LeaseResources `json:"resources"`
+	TTLSeconds int            `json:"ttl_seconds"`
+	Userdata   string         `json:"userdata"`
+}
+
+// ExecRun (Wisper → agent) runs a single synchronous command in a lease.
+type ExecRun struct {
+	Envelope
+	LeaseID string   `json:"leaseId"`
+	Command []string `json:"command"`
+}
+
+// LeaseRelease (Wisper → agent) tears a lease down.
+type LeaseRelease struct {
+	Envelope
+	LeaseID string `json:"leaseId"`
+}
+
+// LeaseAccepted (agent → Wisper) acknowledges a lease.create and reports the
+// wisp contract it mapped to.
+type LeaseAccepted struct {
+	Envelope
+	LeaseID        string `json:"leaseId"`
+	WispContractID string `json:"wispContractId"`
+	Status         string `json:"status"`
+}
+
+// NewLeaseAccepted builds a lease.accepted carrying the request rid.
+func NewLeaseAccepted(rid uint32, leaseID, wispContractID, status string) LeaseAccepted {
+	return LeaseAccepted{
+		Envelope:       Envelope{Type: TypeLeaseAccepted, Rid: rid},
+		LeaseID:        leaseID,
+		WispContractID: wispContractID,
+		Status:         status,
+	}
+}
+
+// LeaseReady (agent → Wisper) signals the lease is provisioned and runnable. It
+// is unsolicited (no rid): wisp provisions synchronously, so it follows the
+// lease.accepted immediately.
+type LeaseReady struct {
+	Envelope
+	LeaseID string `json:"leaseId"`
+}
+
+// NewLeaseReady builds a lease.ready frame.
+func NewLeaseReady(leaseID string) LeaseReady {
+	return LeaseReady{
+		Envelope: Envelope{Type: TypeLeaseReady},
+		LeaseID:  leaseID,
+	}
+}
+
+// LeaseFailed (agent → Wisper) reports that a lease.create could not be honored.
+type LeaseFailed struct {
+	Envelope
+	LeaseID string `json:"leaseId"`
+	Error   string `json:"error"`
+}
+
+// NewLeaseFailed builds a lease.failed carrying the request rid.
+func NewLeaseFailed(rid uint32, leaseID, errMsg string) LeaseFailed {
+	return LeaseFailed{
+		Envelope: Envelope{Type: TypeLeaseFailed, Rid: rid},
+		LeaseID:  leaseID,
+		Error:    errMsg,
+	}
+}
+
+// LeaseReleased (agent → Wisper) confirms a lease.release.
+type LeaseReleased struct {
+	Envelope
+	LeaseID string `json:"leaseId"`
+}
+
+// NewLeaseReleased builds a lease.released carrying the request rid.
+func NewLeaseReleased(rid uint32, leaseID string) LeaseReleased {
+	return LeaseReleased{
+		Envelope: Envelope{Type: TypeLeaseReleased, Rid: rid},
+		LeaseID:  leaseID,
+	}
+}
+
+// ExecResult (agent → Wisper) returns a synchronous exec's captured output. A
+// non-zero exit_code is a normal result, not a tunnel error.
+type ExecResult struct {
+	Envelope
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+	ExitCode int    `json:"exit_code"`
+}
+
+// NewExecResult builds an exec.result carrying the request rid.
+func NewExecResult(rid uint32, stdout, stderr string, exitCode int) ExecResult {
+	return ExecResult{
+		Envelope: Envelope{Type: TypeExecResult, Rid: rid},
+		Stdout:   stdout,
+		Stderr:   stderr,
+		ExitCode: exitCode,
+	}
+}
+
+// LeaseEnded (agent → Wisper, unsolicited) reports that a lease ended on the
+// host side, e.g. because its TTL expired.
+type LeaseEnded struct {
+	Envelope
+	LeaseID string `json:"leaseId"`
+	Reason  string `json:"reason"`
+}
+
+// NewLeaseEnded builds an unsolicited lease.ended frame.
+func NewLeaseEnded(leaseID, reason string) LeaseEnded {
+	return LeaseEnded{
+		Envelope: Envelope{Type: TypeLeaseEnded},
+		LeaseID:  leaseID,
+		Reason:   reason,
+	}
+}

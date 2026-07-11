@@ -1,0 +1,291 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/benjaminfkile/wisp-agent/internal/config"
+	"github.com/benjaminfkile/wisp-agent/internal/tunnel"
+	"github.com/benjaminfkile/wisp-agent/internal/wisp"
+)
+
+// Bridge lifecycle tuning.
+const (
+	// leasePollInterval is how often the bridge polls wisp for TTL expiry.
+	leasePollInterval = 30 * time.Second
+	// Per-call timeouts for the wisp broker. Exec can be slow (it runs a real
+	// command), so it gets the most headroom.
+	wispCreateTimeout = 60 * time.Second
+	wispExecTimeout   = 120 * time.Second
+	wispDeleteTimeout = 30 * time.Second
+	wispGetTimeout    = 10 * time.Second
+)
+
+// leaseState is the bridge's record of one live lease → wisp contract mapping.
+type leaseState struct {
+	contractID    string
+	contractToken string
+	status        string
+}
+
+// leaseReporter is the optional interface a FrameHandler implements to supply the
+// current lease list for host.heartbeat frames.
+type leaseReporter interface {
+	Leases() []tunnel.LeaseStatus
+}
+
+// Bridge is the real FrameHandler: it maps inbound lease/exec tunnel frames onto
+// the local wisp broker's HTTP API and replies on the current connection. All
+// wisp work runs off the read pump (in goroutines) so a slow broker call never
+// blocks frame dispatch.
+type Bridge struct {
+	wisp   *wisp.Client
+	logger *slog.Logger
+
+	mu     sync.Mutex
+	leases map[string]*leaseState
+
+	senderMu sync.Mutex
+	sender   FrameSender
+
+	pollInterval time.Duration
+}
+
+// NewBridge constructs a Bridge over the given wisp client.
+func NewBridge(_ config.Config, wispClient *wisp.Client, logger *slog.Logger) *Bridge {
+	return &Bridge{
+		wisp:         wispClient,
+		logger:       logger,
+		leases:       make(map[string]*leaseState),
+		pollInterval: leasePollInterval,
+	}
+}
+
+// SetSender records the FrameSender for the active session so the bridge can push
+// unsolicited frames (e.g. lease.ended). The agent calls this on each handshake
+// and clears it (nil) when the session ends.
+func (b *Bridge) SetSender(s FrameSender) {
+	b.senderMu.Lock()
+	b.sender = s
+	b.senderMu.Unlock()
+}
+
+func (b *Bridge) activeSender() FrameSender {
+	b.senderMu.Lock()
+	defer b.senderMu.Unlock()
+	return b.sender
+}
+
+// HandleControl routes a lease/exec control frame. Parsing happens inline; the
+// wisp call runs in a goroutine and replies via the captured sender.
+func (b *Bridge) HandleControl(sender FrameSender, env tunnel.Envelope, raw []byte) {
+	switch env.Type {
+	case tunnel.TypeLeaseCreate:
+		var msg tunnel.LeaseCreate
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			b.logger.Warn("drop malformed lease.create", "error", err)
+			return
+		}
+		go b.handleLeaseCreate(sender, msg)
+	case tunnel.TypeExecRun:
+		var msg tunnel.ExecRun
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			b.logger.Warn("drop malformed exec.run", "error", err)
+			return
+		}
+		go b.handleExecRun(sender, msg)
+	case tunnel.TypeLeaseRelease:
+		var msg tunnel.LeaseRelease
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			b.logger.Warn("drop malformed lease.release", "error", err)
+			return
+		}
+		go b.handleLeaseRelease(sender, msg)
+	default:
+		// shell.open / stream.* land here; interactive + streaming is Task 6.
+		b.logger.Debug("unhandled control frame", "t", env.Type, "rid", env.Rid, "sid", env.Sid)
+	}
+}
+
+// HandleBinary logs and drops: binary stream frames (PTY/exec I/O) are Task 6.
+func (b *Bridge) HandleBinary(_ FrameSender, frame tunnel.BinaryFrame) {
+	b.logger.Debug("unhandled binary frame (streaming is Task 6)",
+		"channel", frame.Channel, "sid", frame.Sid, "bytes", len(frame.Data))
+}
+
+func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {
+	ctx, cancel := context.WithTimeout(context.Background(), wispCreateTimeout)
+	defer cancel()
+
+	resp, err := b.wisp.CreateContract(ctx, wisp.CreateContractRequest{
+		TTLSeconds: msg.TTLSeconds,
+		Image:      msg.Image,
+		Network:    msg.Network,
+		Resources: wisp.Resources{
+			CPUs:     msg.Resources.CPUs,
+			MemoryMB: msg.Resources.MemoryMB,
+			Pids:     msg.Resources.Pids,
+		},
+		Userdata: msg.Userdata,
+	})
+	if err != nil {
+		b.logger.Warn("lease.create failed", "leaseId", msg.LeaseID, "error", err)
+		b.send(sender, tunnel.NewLeaseFailed(msg.Rid, msg.LeaseID, err.Error()))
+		return
+	}
+
+	b.mu.Lock()
+	b.leases[msg.LeaseID] = &leaseState{
+		contractID:    resp.ContractID,
+		contractToken: resp.Token,
+		status:        resp.Status,
+	}
+	b.mu.Unlock()
+
+	// wisp provisions synchronously, so the lease is immediately runnable.
+	b.send(sender, tunnel.NewLeaseAccepted(msg.Rid, msg.LeaseID, resp.ContractID, resp.Status))
+	b.send(sender, tunnel.NewLeaseReady(msg.LeaseID))
+}
+
+func (b *Bridge) handleExecRun(sender FrameSender, msg tunnel.ExecRun) {
+	b.mu.Lock()
+	ls, ok := b.leases[msg.LeaseID]
+	b.mu.Unlock()
+	if !ok {
+		b.sendError(sender, msg.Rid, "unknown_lease", "no such lease: "+msg.LeaseID)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), wispExecTimeout)
+	defer cancel()
+
+	resp, err := b.wisp.Exec(ctx, ls.contractID, ls.contractToken, msg.Command)
+	if err != nil {
+		// A transport/HTTP failure is an error frame; a non-zero command exit is
+		// a normal exec.result handled below.
+		b.logger.Warn("exec.run wisp error", "leaseId", msg.LeaseID, "error", err)
+		b.sendError(sender, msg.Rid, "wisp_error", err.Error())
+		return
+	}
+	b.send(sender, tunnel.NewExecResult(msg.Rid, resp.Stdout, resp.Stderr, resp.ExitCode))
+}
+
+func (b *Bridge) handleLeaseRelease(sender FrameSender, msg tunnel.LeaseRelease) {
+	b.mu.Lock()
+	ls, ok := b.leases[msg.LeaseID]
+	delete(b.leases, msg.LeaseID)
+	b.mu.Unlock()
+
+	if ok {
+		ctx, cancel := context.WithTimeout(context.Background(), wispDeleteTimeout)
+		defer cancel()
+		if err := b.wisp.DeleteContract(ctx, ls.contractID, ls.contractToken); err != nil {
+			b.logger.Warn("lease.release wisp delete failed", "leaseId", msg.LeaseID, "error", err)
+		}
+	}
+	b.send(sender, tunnel.NewLeaseReleased(msg.Rid, msg.LeaseID))
+}
+
+// Leases returns the current lease list for host.heartbeat frames.
+func (b *Bridge) Leases() []tunnel.LeaseStatus {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]tunnel.LeaseStatus, 0, len(b.leases))
+	for id, ls := range b.leases {
+		out = append(out, tunnel.LeaseStatus{
+			LeaseID:        id,
+			WispContractID: ls.contractID,
+			Status:         ls.status,
+		})
+	}
+	return out
+}
+
+// Poll runs the TTL-expiry poller until ctx is canceled.
+func (b *Bridge) Poll(ctx context.Context) {
+	interval := b.pollInterval
+	if interval <= 0 {
+		interval = leasePollInterval
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			b.checkExpiredLeases(ctx)
+		}
+	}
+}
+
+// checkExpiredLeases asks wisp about each tracked lease; leases that are gone
+// (404) or expired (terminal status / no TTL remaining) are dropped and reported
+// via an unsolicited lease.ended on the active sender.
+func (b *Bridge) checkExpiredLeases(ctx context.Context) {
+	b.mu.Lock()
+	contractByLease := make(map[string]string, len(b.leases))
+	for id, ls := range b.leases {
+		contractByLease[id] = ls.contractID
+	}
+	b.mu.Unlock()
+
+	for leaseID, contractID := range contractByLease {
+		callCtx, cancel := context.WithTimeout(ctx, wispGetTimeout)
+		resp, err := b.wisp.GetContract(callCtx, contractID)
+		cancel()
+
+		expired := false
+		var apiErr *wisp.APIError
+		switch {
+		case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound:
+			expired = true
+		case err != nil:
+			// Transient failure: leave the lease in place and retry next tick.
+			continue
+		default:
+			expired = contractEnded(resp)
+		}
+		if !expired {
+			continue
+		}
+
+		b.mu.Lock()
+		delete(b.leases, leaseID)
+		b.mu.Unlock()
+		if s := b.activeSender(); s != nil {
+			b.send(s, tunnel.NewLeaseEnded(leaseID, "expired"))
+		}
+	}
+}
+
+// contractEnded reports whether a GET /contracts/{id} response indicates the
+// contract is no longer usable.
+func contractEnded(resp wisp.GetContractResponse) bool {
+	switch resp.Status {
+	case "expired", "ended", "gone", "stopped", "dead", "released", "failed":
+		return true
+	}
+	return resp.TTLSecondsRemaining <= 0
+}
+
+func (b *Bridge) sendError(sender FrameSender, rid uint32, code, message string) {
+	e := tunnel.NewError(code, message)
+	e.Rid = rid
+	b.send(sender, e)
+}
+
+func (b *Bridge) send(sender FrameSender, v any) {
+	if sender == nil {
+		b.logger.Warn("no active sender; dropping outbound frame")
+		return
+	}
+	if err := sender.SendControl(v); err != nil {
+		b.logger.Warn("send control frame failed", "error", err)
+	}
+}
