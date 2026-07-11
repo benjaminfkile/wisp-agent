@@ -215,7 +215,7 @@ func TestBridgeExecRun(t *testing.T) {
 	env, raw = mustRaw(t, tunnel.ExecRun{
 		Envelope: tunnel.Envelope{Type: tunnel.TypeExecRun, Rid: 2},
 		LeaseID:  "l1",
-		Command:  []string{"sh", "-c", "exit 7"},
+		Command:  "sh -c 'exit 7'",
 	})
 	b.HandleControl(sender, env, raw)
 
@@ -235,7 +235,7 @@ func TestBridgeExecRun(t *testing.T) {
 	if auth != "Bearer ct1" {
 		t.Fatalf("exec Authorization = %q, want per-contract token", auth)
 	}
-	if !strings.Contains(body, `"command":["sh","-c","exit 7"]`) {
+	if !strings.Contains(body, `"command":"sh -c 'exit 7'"`) {
 		t.Fatalf("exec body = %q", body)
 	}
 }
@@ -249,7 +249,7 @@ func TestBridgeExecUnknownLease(t *testing.T) {
 	env, raw := mustRaw(t, tunnel.ExecRun{
 		Envelope: tunnel.Envelope{Type: tunnel.TypeExecRun, Rid: 9},
 		LeaseID:  "nope",
-		Command:  []string{"echo"},
+		Command:  "echo",
 	})
 	b.HandleControl(sender, env, raw)
 
@@ -287,7 +287,7 @@ func TestBridgeExecWispError(t *testing.T) {
 	sender.waitFor(t, 2)
 
 	env, raw = mustRaw(t, tunnel.ExecRun{
-		Envelope: tunnel.Envelope{Type: tunnel.TypeExecRun, Rid: 2}, LeaseID: "l1", Command: []string{"echo"},
+		Envelope: tunnel.Envelope{Type: tunnel.TypeExecRun, Rid: 2}, LeaseID: "l1", Command: "echo",
 	})
 	b.HandleControl(sender, env, raw)
 

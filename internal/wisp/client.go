@@ -102,10 +102,10 @@ func (c *Client) CreateContract(ctx context.Context, req CreateContractRequest) 
 }
 
 // Exec runs a synchronous command in a contract using its per-contract token.
-func (c *Client) Exec(ctx context.Context, contractID, contractToken string, command []string) (ExecResponse, error) {
+func (c *Client) Exec(ctx context.Context, contractID, contractToken string, command string) (ExecResponse, error) {
 	var out ExecResponse
 	body := struct {
-		Command []string `json:"command"`
+		Command string `json:"command"`
 	}{Command: command}
 	path := "/contracts/" + contractID + "/exec"
 	if err := c.do(ctx, http.MethodPost, path, contractToken, body, &out); err != nil {
