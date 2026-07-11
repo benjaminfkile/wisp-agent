@@ -1,0 +1,9 @@
+# Normalize line endings to LF in the repo regardless of contributor OS
+# (grunt builds on Linux; keep Go source and scripts LF).
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
