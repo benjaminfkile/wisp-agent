@@ -207,6 +207,29 @@ func TestBridgeLeaseCreate(t *testing.T) {
 	}
 }
 
+func TestBridgeLeaseCreateForwardsEnv(t *testing.T) {
+	fw := &fakeWisp{}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1},
+		LeaseID:  "l1",
+		Image:    "ubuntu:24.04",
+		Env:      map[string]string{"FOO": "bar"},
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
+	fw.mu.Lock()
+	body := fw.createBody
+	fw.mu.Unlock()
+	if !strings.Contains(body, `"env":{"FOO":"bar"}`) {
+		t.Fatalf("CreateContract body missing forwarded env\n got: %s", body)
+	}
+}
+
 func TestBridgeExecRun(t *testing.T) {
 	fw := &fakeWisp{execStdout: "hi\n", execStderr: "warn\n", execExit: 7}
 	b, srv := newTestBridge(t, fw)

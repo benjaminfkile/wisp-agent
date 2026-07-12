@@ -120,4 +120,39 @@ func TestLeaseCreateRoundTrip(t *testing.T) {
 	if lc.TTLSeconds != 900 || lc.Image != "alpine:3.20" || lc.Network != "bridge" {
 		t.Fatalf("fields lost: %+v", lc)
 	}
+	// env is optional: absent in this frame → nil map.
+	if lc.Env != nil {
+		t.Fatalf("env should be nil when absent: %+v", lc.Env)
+	}
+}
+
+// TestLeaseCreateEnv verifies the optional env map decodes when present and is
+// omitted from the encoding when empty.
+func TestLeaseCreateEnv(t *testing.T) {
+	raw := `{"t":"lease.create","rid":12,"leaseId":"l1","env":{"FOO":"bar","BAZ":"qux"}}`
+	var lc LeaseCreate
+	if err := json.Unmarshal([]byte(raw), &lc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if lc.Env["FOO"] != "bar" || lc.Env["BAZ"] != "qux" {
+		t.Fatalf("env decoded wrong: %+v", lc.Env)
+	}
+
+	// Re-encoding carries env back out.
+	b, err := json.Marshal(lc)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(b), `"env":`) || !strings.Contains(string(b), `"FOO":"bar"`) {
+		t.Fatalf("env not re-encoded: %s", b)
+	}
+
+	// omitempty: an empty/nil env is dropped from the wire form.
+	b, err = json.Marshal(LeaseCreate{Envelope: Envelope{Type: TypeLeaseCreate}, LeaseID: "l1"})
+	if err != nil {
+		t.Fatalf("marshal empty: %v", err)
+	}
+	if strings.Contains(string(b), `"env"`) {
+		t.Fatalf("empty env should be omitted: %s", b)
+	}
 }

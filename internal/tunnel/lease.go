@@ -24,6 +24,10 @@ type LeaseCreate struct {
 	Resources  LeaseResources `json:"resources"`
 	TTLSeconds int            `json:"ttl_seconds"`
 	Userdata   string         `json:"userdata"`
+	// Env is an OPTIONAL, opaque environment map (string→string) forwarded
+	// verbatim to wisp's POST /contracts. The agent never interprets it and
+	// never logs its values. Absent/empty = current behavior.
+	Env map[string]string `json:"env,omitempty"`
 }
 
 // ExecRun (Wisper → agent) runs a single synchronous command in a lease. The

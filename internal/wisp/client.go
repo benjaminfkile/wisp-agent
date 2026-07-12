@@ -52,6 +52,9 @@ type CreateContractRequest struct {
 	Network    string    `json:"network"`
 	Resources  Resources `json:"resources"`
 	Userdata   string    `json:"userdata"`
+	// Env is an OPTIONAL, opaque environment map forwarded to wisp verbatim.
+	// It is omitted from the request body entirely when empty/nil.
+	Env map[string]string `json:"env,omitempty"`
 }
 
 // CreateContractResponse is the 201 body from POST /contracts. Token is the
