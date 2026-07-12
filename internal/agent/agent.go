@@ -10,11 +10,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"math/rand"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/benjaminfkile/wisp-agent/internal/config"
 	"github.com/benjaminfkile/wisp-agent/internal/tunnel"
@@ -130,17 +133,71 @@ func (a *Agent) Run(ctx context.Context) error {
 			backoff = initialBackoff
 		}
 
-		delay := jitter(backoff)
-		a.logger.Warn("tunnel connection ended; reconnecting",
-			"error", err, "delay", delay.String())
+		base, stop, superseded := planReconnect(err, a.cfg.SupersedeBackoff, backoff)
+		if superseded && stop {
+			// Another agent holds the tunnel for this host token and the
+			// operator opted out of reconnecting; give up rather than fight it.
+			a.logger.Warn("tunnel superseded by another agent holding this host token; not reconnecting",
+				"error", err)
+			return err
+		}
+
+		delay := jitter(base)
+		if superseded {
+			a.logger.Warn("tunnel superseded by another agent holding this host token; backing off",
+				"error", err, "delay", delay.String())
+		} else {
+			a.logger.Warn("tunnel connection ended; reconnecting",
+				"error", err, "delay", delay.String())
+		}
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(delay):
 		}
-		backoff = nextBackoff(backoff)
+
+		if superseded {
+			// The supersede cool-down is a full reset, not a step in the fast
+			// network-drop schedule: a later genuine drop should reconnect fast.
+			backoff = initialBackoff
+		} else {
+			backoff = nextBackoff(backoff)
+		}
 	}
+}
+
+// planReconnect decides how the reconnect loop should react to a session that
+// ended with err. A server-initiated supersede close means another agent grabbed
+// this host token's tunnel; hot-reconnecting would fight it in a reconnect storm,
+// so back off by supersedeBackoff (or stop when it is non-positive). Ordinary
+// drops (network errors, dead-peer timeouts) keep the fast exponential schedule.
+//
+// base is the delay to wait before the next dial (jitter is applied by the
+// caller); stop reports whether to abandon the reconnect loop entirely;
+// superseded reports whether the close was a supersede.
+func planReconnect(err error, supersedeBackoff, normalBackoff time.Duration) (base time.Duration, stop, superseded bool) {
+	if !isSupersedeClose(err) {
+		return normalBackoff, false, false
+	}
+	if supersedeBackoff <= 0 {
+		return 0, true, true
+	}
+	return supersedeBackoff, false, true
+}
+
+// isSupersedeClose reports whether err is a manager-initiated WebSocket close
+// signalling that another connection superseded this one. The manager sends a
+// normal (1000) close whose reason names the supersede; be lenient about the
+// exact code and match on the reason text so a policy-violation (1008) variant
+// is caught too.
+func isSupersedeClose(err error) bool {
+	var ce *websocket.CloseError
+	if !errors.As(err, &ce) {
+		return false
+	}
+	text := strings.ToLower(ce.Text)
+	return strings.Contains(text, "supersed") || strings.Contains(text, "superced")
 }
 
 // runOnce performs one full connection attempt: dial, handshake, then serve the
