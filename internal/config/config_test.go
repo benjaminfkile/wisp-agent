@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestLoadValidWithDefaults(t *testing.T) {
 	cfg, err := Load([]string{"--manager", "wss://m/agent", "--host-token", "ht"})
@@ -15,6 +18,28 @@ func TestLoadValidWithDefaults(t *testing.T) {
 	}
 	if cfg.PingInterval != DefaultPingInterval {
 		t.Fatalf("PingInterval = %s, want default %s", cfg.PingInterval, DefaultPingInterval)
+	}
+	if cfg.SupersedeBackoff != DefaultSupersedeBackoff {
+		t.Fatalf("SupersedeBackoff = %s, want default %s", cfg.SupersedeBackoff, DefaultSupersedeBackoff)
+	}
+}
+
+func TestLoadSupersedeBackoffFlagAndEnv(t *testing.T) {
+	cfg, err := Load([]string{"--manager", "wss://m", "--host-token", "ht", "--supersede-backoff", "0"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SupersedeBackoff != 0 {
+		t.Fatalf("SupersedeBackoff = %s, want 0 (stop reconnecting)", cfg.SupersedeBackoff)
+	}
+
+	t.Setenv("WISP_AGENT_SUPERSEDE_BACKOFF", "90s")
+	fromEnv, err := Load([]string{"--manager", "wss://m", "--host-token", "ht"})
+	if err != nil {
+		t.Fatalf("Load with env: %v", err)
+	}
+	if fromEnv.SupersedeBackoff != 90*time.Second {
+		t.Fatalf("SupersedeBackoff = %s, want 90s from env", fromEnv.SupersedeBackoff)
 	}
 }
 

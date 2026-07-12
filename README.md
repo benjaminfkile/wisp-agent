@@ -17,7 +17,9 @@ wisp-agent \
   --wisp-token <local wisp app token>
 ```
 
-Every flag also reads a `WISP_AGENT_*` environment variable (`WISP_AGENT_MANAGER`, `WISP_AGENT_HOST_TOKEN`, `WISP_AGENT_WISP_URL`, `WISP_AGENT_WISP_TOKEN`); a flag on the command line overrides the environment. `--ping-interval` defaults to 30s (tunnel keepalive).
+Every flag also reads a `WISP_AGENT_*` environment variable (`WISP_AGENT_MANAGER`, `WISP_AGENT_HOST_TOKEN`, `WISP_AGENT_WISP_URL`, `WISP_AGENT_WISP_TOKEN`, `WISP_AGENT_SUPERSEDE_BACKOFF`); a flag on the command line overrides the environment. `--ping-interval` defaults to 30s (tunnel keepalive).
+
+`--supersede-backoff` (default 5m) controls how the agent reacts when the manager closes the tunnel because another connection superseded it — i.e. two agents share a host token. Ordinary network drops reconnect fast, but a supersede close waits this long before reconnecting so the two agents don't fight in a reconnect storm. A non-positive value (`--supersede-backoff 0`) makes the agent stop reconnecting after a supersede and log that another agent holds the tunnel.
 
 ## Layout
 

@@ -175,6 +175,79 @@ func TestAgentReconnectsAfterDrop(t *testing.T) {
 	}
 }
 
+// TestAgentBacksOffOnSupersede verifies that when the manager closes the tunnel
+// with a supersede reason, the agent does NOT hot-reconnect (it backs off),
+// unlike a plain network drop which reconnects fast.
+func TestAgentBacksOffOnSupersede(t *testing.T) {
+	handshakes := make(chan int, 8)
+	var mu sync.Mutex
+	conns := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := testUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		mu.Lock()
+		conns++
+		n := conns
+		mu.Unlock()
+
+		if _, _, err := ws.ReadMessage(); err != nil { // hello
+			return
+		}
+		if err := ws.WriteJSON(tunnel.NewHelloAck("sess", 30000, 65536, 262144, 30)); err != nil {
+			return
+		}
+		handshakes <- n
+
+		if n == 1 {
+			// Close with a supersede reason to force the back-off path.
+			msg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "superseded by new connection")
+			_ = ws.WriteControl(websocket.CloseMessage, msg, time.Now().Add(time.Second))
+			return
+		}
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cfg := testConfig()
+	cfg.ManagerURL = wsURL(srv.URL)
+	// Back off well beyond the test's observation window on supersede.
+	cfg.SupersedeBackoff = 30 * time.Second
+
+	a := New(cfg, discardLogger())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = a.Run(ctx) }()
+
+	// First handshake happens promptly.
+	select {
+	case n := <-handshakes:
+		if n != 1 {
+			t.Fatalf("first handshake number = %d", n)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first handshake did not complete")
+	}
+
+	// A supersede close must NOT trigger a fast reconnect: no second handshake
+	// should arrive within a window far shorter than the supersede backoff.
+	select {
+	case n := <-handshakes:
+		t.Fatalf("agent hot-reconnected after supersede (handshake %d); expected back-off", n)
+	case <-time.After(1 * time.Second):
+		// Expected: still backing off.
+	}
+}
+
 // TestBuildCapabilityFromWisp verifies the capability is derived from wisp's
 // GET /images response.
 func TestBuildCapabilityFromWisp(t *testing.T) {

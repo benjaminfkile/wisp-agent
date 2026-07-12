@@ -16,6 +16,12 @@ const (
 	DefaultWispURL = "http://127.0.0.1:8080"
 	// DefaultPingInterval is the tunnel keepalive cadence (docs/TUNNEL.md §7).
 	DefaultPingInterval = 30 * time.Second
+	// DefaultSupersedeBackoff is how long the agent waits before reconnecting
+	// after the manager closed the tunnel because another connection superseded
+	// it (two agents sharing a host token). It is deliberately long — a fast
+	// hot-reconnect would fight the other agent in a reconnect storm. A
+	// non-positive value disables reconnect after a supersede entirely.
+	DefaultSupersedeBackoff = 5 * time.Minute
 )
 
 // Config is the validated runtime configuration for the agent.
@@ -31,6 +37,13 @@ type Config struct {
 	WispToken string
 	// PingInterval is the WebSocket ping cadence.
 	PingInterval time.Duration
+	// SupersedeBackoff is how long to wait before reconnecting after the
+	// manager superseded this connection with another agent holding the same
+	// host token. Normal network drops still reconnect fast; only a
+	// server-initiated supersede close waits this long. A non-positive value
+	// means the agent stops reconnecting after a supersede (it logs that
+	// another agent holds the tunnel and exits the reconnect loop).
+	SupersedeBackoff time.Duration
 }
 
 // Load parses configuration from args (typically os.Args[1:]). Each flag falls
@@ -43,17 +56,20 @@ func Load(args []string) (Config, error) {
 	wispURL := fs.String("wisp", env("WISP_AGENT_WISP_URL", DefaultWispURL), "local wisp broker base URL")
 	wispToken := fs.String("wisp-token", env("WISP_AGENT_WISP_TOKEN", ""), "local wisp app token")
 	pingInterval := fs.Duration("ping-interval", DefaultPingInterval, "WebSocket ping interval")
+	supersedeBackoff := fs.Duration("supersede-backoff", envDuration("WISP_AGENT_SUPERSEDE_BACKOFF", DefaultSupersedeBackoff),
+		"delay before reconnecting after the manager superseded this connection; non-positive stops reconnecting")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
 
 	cfg := Config{
-		ManagerURL:   *managerURL,
-		HostToken:    *hostToken,
-		WispURL:      *wispURL,
-		WispToken:    *wispToken,
-		PingInterval: *pingInterval,
+		ManagerURL:       *managerURL,
+		HostToken:        *hostToken,
+		WispURL:          *wispURL,
+		WispToken:        *wispToken,
+		PingInterval:     *pingInterval,
+		SupersedeBackoff: *supersedeBackoff,
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -83,4 +99,18 @@ func env(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// envDuration reads a duration from the environment, falling back to def when the
+// variable is unset or unparseable.
+func envDuration(key string, def time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return def
+	}
+	return d
 }
