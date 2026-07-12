@@ -49,6 +49,49 @@ func TestCreateContractUsesAppToken(t *testing.T) {
 	}
 }
 
+func TestCreateContractEnv(t *testing.T) {
+	// env present → included in the POST body; absent → omitted entirely.
+	cases := []struct {
+		name    string
+		env     map[string]string
+		wantKey string // substring that must appear, "" means env must be absent
+		absent  bool
+	}{
+		{name: "present", env: map[string]string{"FOO": "bar"}, wantKey: `"env":{"FOO":"bar"}`},
+		{name: "nil", env: nil, absent: true},
+		{name: "empty", env: map[string]string{}, absent: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				gotBody = string(b)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"contract_id":"c1","token":"ct1","status":"ready"}`))
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, "app-token", srv.Client())
+			if _, err := c.CreateContract(context.Background(), CreateContractRequest{
+				Image: "ubuntu:24.04",
+				Env:   tc.env,
+			}); err != nil {
+				t.Fatalf("CreateContract: %v", err)
+			}
+			if tc.absent {
+				if contains(gotBody, `"env"`) {
+					t.Fatalf("env should be omitted\n got: %s", gotBody)
+				}
+				return
+			}
+			if !contains(gotBody, tc.wantKey) {
+				t.Fatalf("body missing %s\n got: %s", tc.wantKey, gotBody)
+			}
+		})
+	}
+}
+
 func TestExecUsesContractToken(t *testing.T) {
 	var gotAuth, gotPath, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

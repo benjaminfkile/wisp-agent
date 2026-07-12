@@ -38,6 +38,10 @@ go vet ./...
 go test ./...
 ```
 
+## Limitations / TODO
+
+Lease `env` injection is plaintext (v1); hardening to a secret channel is tracked in the wisper-api docs/TUNNEL.md TODO.
+
 ## Container
 
 ```sh

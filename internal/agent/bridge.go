@@ -176,6 +176,7 @@ func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {
 			Pids:     msg.Resources.Pids,
 		},
 		Userdata: msg.Userdata,
+		Env:      msg.Env,
 	})
 	if err != nil {
 		b.logger.Warn("lease.create failed", "leaseId", msg.LeaseID, "error", err)
