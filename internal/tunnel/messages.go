@@ -19,9 +19,13 @@ type CapabilityLimits struct {
 // Capability advertises the images and per-lease limits this host's wisp can
 // serve. It mirrors the shape of wisp's GET /images response.
 type Capability struct {
-	Images  []string         `json:"images"`
-	Default string           `json:"default"`
-	Limits  CapabilityLimits `json:"limits"`
+	Images  []string `json:"images"`
+	Default string   `json:"default"`
+	// OS is the host container OS ("linux"|"windows") reported by wisp's
+	// /images document. Optional: older wisp omits it, in which case it stays
+	// empty ("unknown") and the field is dropped from the wire.
+	OS     string           `json:"os,omitempty"`
+	Limits CapabilityLimits `json:"limits"`
 }
 
 // Capacity is the host's advertised lease/stream ceilings.

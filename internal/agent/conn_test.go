@@ -260,6 +260,7 @@ func TestBuildCapabilityFromWisp(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"images": ["ubuntu:24.04", "alpine:3.20"],
 			"default": "ubuntu:24.04",
+			"os": "linux",
 			"limits": {
 				"max_ttl_seconds": 7200,
 				"max_cpus": 4,
@@ -279,11 +280,44 @@ func TestBuildCapabilityFromWisp(t *testing.T) {
 	if len(cap.Images) != 2 || cap.Default != "ubuntu:24.04" {
 		t.Fatalf("images/default not parsed: %+v", cap)
 	}
+	if cap.OS != "linux" {
+		t.Fatalf("os not parsed: %+v", cap)
+	}
 	if cap.Limits.MaxTTLSeconds != 7200 || cap.Limits.MaxCPUs != 4 || cap.Limits.MaxMemoryMB != 4096 {
 		t.Fatalf("limits not parsed: %+v", cap.Limits)
 	}
 	if cap.Limits.PidsLimit != 1024 || len(cap.Limits.Networks) != 2 {
 		t.Fatalf("pids/networks not parsed: %+v", cap.Limits)
+	}
+}
+
+// TestBuildCapabilityOSAbsent verifies that a /images response from an older
+// wisp that omits "os" degrades to an empty (unknown) OS rather than failing.
+func TestBuildCapabilityOSAbsent(t *testing.T) {
+	wisp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/images" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"images": ["ubuntu:24.04"],
+			"default": "ubuntu:24.04",
+			"limits": {"networks": ["none"]}
+		}`))
+	}))
+	defer wisp.Close()
+
+	cfg := testConfig()
+	cfg.WispURL = wisp.URL
+	a := New(cfg, discardLogger())
+
+	cap := a.buildCapability(context.Background())
+	if cap.OS != "" {
+		t.Fatalf("absent os should degrade to empty, got %q", cap.OS)
+	}
+	if len(cap.Images) != 1 {
+		t.Fatalf("images not parsed: %+v", cap)
 	}
 }
 

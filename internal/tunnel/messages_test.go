@@ -14,6 +14,7 @@ func TestHelloJSONKeys(t *testing.T) {
 		Capability{
 			Images:  []string{"ubuntu:24.04"},
 			Default: "ubuntu:24.04",
+			OS:      "linux",
 			Limits: CapabilityLimits{
 				MaxTTLSeconds: 3600,
 				MaxCPUs:       2,
@@ -39,6 +40,7 @@ func TestHelloJSONKeys(t *testing.T) {
 		`"capability":`,
 		`"images":`,
 		`"default":`,
+		`"os":"linux"`,
 		`"limits":`,
 		`"max_ttl_seconds":`,
 		`"max_cpus":`,
@@ -80,6 +82,45 @@ func TestHelloRoundTrip(t *testing.T) {
 	}
 	if out.Capability.Limits.MaxCPUs != 1.5 || out.Capacity.MaxStreams != 9 {
 		t.Fatalf("round-trip mismatch: %+v", out)
+	}
+}
+
+// TestHelloCapabilityOSOmitempty verifies the container OS is carried when
+// present and dropped from the wire when empty (back-compat with older wisp
+// that doesn't report os).
+func TestHelloCapabilityOSOmitempty(t *testing.T) {
+	// Present: os travels on the wire and round-trips.
+	withOS := NewHello("v1", "w1",
+		Capability{Images: []string{"a"}, Default: "a", OS: "windows", Limits: CapabilityLimits{Networks: []string{"none"}}},
+		Capacity{MaxLeases: 1, MaxStreams: 1},
+	)
+	b, err := json.Marshal(withOS)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(b), `"os":"windows"`) {
+		t.Errorf("hello JSON missing os key\n got: %s", b)
+	}
+	var out Hello
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Capability.OS != "windows" {
+		t.Errorf("os not round-tripped: %q", out.Capability.OS)
+	}
+
+	// Absent: an empty os is omitted so the wire stays byte-compatible with the
+	// pre-os C# server.
+	noOS := NewHello("v1", "w1",
+		Capability{Images: []string{"a"}, Default: "a", Limits: CapabilityLimits{Networks: []string{"none"}}},
+		Capacity{MaxLeases: 1, MaxStreams: 1},
+	)
+	b, err = json.Marshal(noOS)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(b), `"os"`) {
+		t.Errorf("empty os must be omitted from the wire\n got: %s", b)
 	}
 }
 
