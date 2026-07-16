@@ -22,6 +22,15 @@ const (
 	// hot-reconnect would fight the other agent in a reconnect storm. A
 	// non-positive value disables reconnect after a supersede entirely.
 	DefaultSupersedeBackoff = 5 * time.Minute
+
+	// Per-call timeouts for the wisp broker calls made on the lease path. The
+	// create path blocks while a lease provisions (clone/build/host can take
+	// minutes for heavy images), so operators can raise these ceilings without
+	// recompiling. Exec runs a real command, so it gets the most headroom.
+	DefaultWispCreateTimeout = 60 * time.Second
+	DefaultWispExecTimeout   = 120 * time.Second
+	DefaultWispDeleteTimeout = 30 * time.Second
+	DefaultWispGetTimeout    = 10 * time.Second
 )
 
 // Config is the validated runtime configuration for the agent.
@@ -44,6 +53,15 @@ type Config struct {
 	// means the agent stops reconnecting after a supersede (it logs that
 	// another agent holds the tunnel and exits the reconnect loop).
 	SupersedeBackoff time.Duration
+	// WispCreateTimeout bounds the wisp create-contract call (lease.create).
+	WispCreateTimeout time.Duration
+	// WispExecTimeout bounds the synchronous wisp exec call (exec.run). The
+	// streaming-exec path (exec.open) is deliberately not wall-clock bounded.
+	WispExecTimeout time.Duration
+	// WispDeleteTimeout bounds the wisp delete-contract call (lease.release).
+	WispDeleteTimeout time.Duration
+	// WispGetTimeout bounds the wisp get-contract call used by the TTL poller.
+	WispGetTimeout time.Duration
 }
 
 // Load parses configuration from args (typically os.Args[1:]). Each flag falls
@@ -58,18 +76,30 @@ func Load(args []string) (Config, error) {
 	pingInterval := fs.Duration("ping-interval", DefaultPingInterval, "WebSocket ping interval")
 	supersedeBackoff := fs.Duration("supersede-backoff", envDuration("WISP_AGENT_SUPERSEDE_BACKOFF", DefaultSupersedeBackoff),
 		"delay before reconnecting after the manager superseded this connection; non-positive stops reconnecting")
+	wispCreateTimeout := fs.Duration("wisp-create-timeout", envDuration("WISP_AGENT_CREATE_TIMEOUT", DefaultWispCreateTimeout),
+		"timeout for the wisp create-contract call (lease.create)")
+	wispExecTimeout := fs.Duration("wisp-exec-timeout", envDuration("WISP_AGENT_EXEC_TIMEOUT", DefaultWispExecTimeout),
+		"timeout for the synchronous wisp exec call (exec.run); does not affect streaming exec")
+	wispDeleteTimeout := fs.Duration("wisp-delete-timeout", envDuration("WISP_AGENT_DELETE_TIMEOUT", DefaultWispDeleteTimeout),
+		"timeout for the wisp delete-contract call (lease.release)")
+	wispGetTimeout := fs.Duration("wisp-get-timeout", envDuration("WISP_AGENT_GET_TIMEOUT", DefaultWispGetTimeout),
+		"timeout for the wisp get-contract call (TTL poller)")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
 
 	cfg := Config{
-		ManagerURL:       *managerURL,
-		HostToken:        *hostToken,
-		WispURL:          *wispURL,
-		WispToken:        *wispToken,
-		PingInterval:     *pingInterval,
-		SupersedeBackoff: *supersedeBackoff,
+		ManagerURL:        *managerURL,
+		HostToken:         *hostToken,
+		WispURL:           *wispURL,
+		WispToken:         *wispToken,
+		PingInterval:      *pingInterval,
+		SupersedeBackoff:  *supersedeBackoff,
+		WispCreateTimeout: *wispCreateTimeout,
+		WispExecTimeout:   *wispExecTimeout,
+		WispDeleteTimeout: *wispDeleteTimeout,
+		WispGetTimeout:    *wispGetTimeout,
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err

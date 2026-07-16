@@ -18,12 +18,6 @@ import (
 const (
 	// leasePollInterval is how often the bridge polls wisp for TTL expiry.
 	leasePollInterval = 30 * time.Second
-	// Per-call timeouts for the wisp broker. Exec can be slow (it runs a real
-	// command), so it gets the most headroom.
-	wispCreateTimeout = 60 * time.Second
-	wispExecTimeout   = 120 * time.Second
-	wispDeleteTimeout = 30 * time.Second
-	wispGetTimeout    = 10 * time.Second
 )
 
 // leaseState is the bridge's record of one live lease → wisp contract mapping.
@@ -61,18 +55,37 @@ type Bridge struct {
 	sender   FrameSender
 
 	pollInterval time.Duration
+	// Per-call timeouts for the wisp broker calls, injected from config.
+	createTimeout time.Duration
+	execTimeout   time.Duration
+	deleteTimeout time.Duration
+	getTimeout    time.Duration
 }
 
 // NewBridge constructs a Bridge over the given wisp client.
-func NewBridge(_ config.Config, wispClient *wisp.Client, logger *slog.Logger) *Bridge {
+func NewBridge(cfg config.Config, wispClient *wisp.Client, logger *slog.Logger) *Bridge {
 	return &Bridge{
-		wisp:         wispClient,
-		logger:       logger,
-		leases:       make(map[string]*leaseState),
-		shells:       make(map[uint32]*shellStream),
-		execs:        make(map[uint32]*execStream),
-		pollInterval: leasePollInterval,
+		wisp:          wispClient,
+		logger:        logger,
+		leases:        make(map[string]*leaseState),
+		shells:        make(map[uint32]*shellStream),
+		execs:         make(map[uint32]*execStream),
+		pollInterval:  leasePollInterval,
+		createTimeout: durationOr(cfg.WispCreateTimeout, config.DefaultWispCreateTimeout),
+		execTimeout:   durationOr(cfg.WispExecTimeout, config.DefaultWispExecTimeout),
+		deleteTimeout: durationOr(cfg.WispDeleteTimeout, config.DefaultWispDeleteTimeout),
+		getTimeout:    durationOr(cfg.WispGetTimeout, config.DefaultWispGetTimeout),
 	}
+}
+
+// durationOr returns d when it is positive, otherwise the fallback. It guards
+// against a zero-valued Config (e.g. in tests) leaving a call with an
+// already-expired timeout.
+func durationOr(d, fallback time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return fallback
 }
 
 // SetSender records the FrameSender for the active session so the bridge can push
@@ -163,7 +176,7 @@ func (b *Bridge) HandleBinary(_ FrameSender, frame tunnel.BinaryFrame) {
 }
 
 func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {
-	ctx, cancel := context.WithTimeout(context.Background(), wispCreateTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), b.createTimeout)
 	defer cancel()
 
 	resp, err := b.wisp.CreateContract(ctx, wisp.CreateContractRequest{
@@ -206,7 +219,7 @@ func (b *Bridge) handleExecRun(sender FrameSender, msg tunnel.ExecRun) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), wispExecTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), b.execTimeout)
 	defer cancel()
 
 	resp, err := b.wisp.Exec(ctx, ls.contractID, ls.contractToken, msg.Command)
@@ -227,7 +240,7 @@ func (b *Bridge) handleLeaseRelease(sender FrameSender, msg tunnel.LeaseRelease)
 	b.mu.Unlock()
 
 	if ok {
-		ctx, cancel := context.WithTimeout(context.Background(), wispDeleteTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), b.deleteTimeout)
 		defer cancel()
 		if err := b.wisp.DeleteContract(ctx, ls.contractID, ls.contractToken); err != nil {
 			b.logger.Warn("lease.release wisp delete failed", "leaseId", msg.LeaseID, "error", err)
@@ -281,7 +294,7 @@ func (b *Bridge) checkExpiredLeases(ctx context.Context) {
 	b.mu.Unlock()
 
 	for leaseID, contractID := range contractByLease {
-		callCtx, cancel := context.WithTimeout(ctx, wispGetTimeout)
+		callCtx, cancel := context.WithTimeout(ctx, b.getTimeout)
 		resp, err := b.wisp.GetContract(callCtx, contractID)
 		cancel()
 

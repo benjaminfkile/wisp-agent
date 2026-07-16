@@ -224,7 +224,7 @@ func (b *Bridge) handleShellOpen(sender FrameSender, msg tunnel.ShellOpen) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), wispCreateTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), b.createTimeout)
 	defer cancel()
 	shell, err := b.wisp.DialShell(ctx, ls.contractID, ls.contractToken)
 	if err != nil {

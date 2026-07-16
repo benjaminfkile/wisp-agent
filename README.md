@@ -17,9 +17,20 @@ wisp-agent \
   --wisp-token <local wisp app token>
 ```
 
-Every flag also reads a `WISP_AGENT_*` environment variable (`WISP_AGENT_MANAGER`, `WISP_AGENT_HOST_TOKEN`, `WISP_AGENT_WISP_URL`, `WISP_AGENT_WISP_TOKEN`, `WISP_AGENT_SUPERSEDE_BACKOFF`); a flag on the command line overrides the environment. `--ping-interval` defaults to 30s (tunnel keepalive).
+Every flag also reads a `WISP_AGENT_*` environment variable (`WISP_AGENT_MANAGER`, `WISP_AGENT_HOST_TOKEN`, `WISP_AGENT_WISP_URL`, `WISP_AGENT_WISP_TOKEN`, `WISP_AGENT_SUPERSEDE_BACKOFF`, `WISP_AGENT_CREATE_TIMEOUT`, `WISP_AGENT_EXEC_TIMEOUT`, `WISP_AGENT_DELETE_TIMEOUT`, `WISP_AGENT_GET_TIMEOUT`); a flag on the command line overrides the environment. `--ping-interval` defaults to 30s (tunnel keepalive).
 
 `--supersede-backoff` (default 5m) controls how the agent reacts when the manager closes the tunnel because another connection superseded it — i.e. two agents share a host token. Ordinary network drops reconnect fast, but a supersede close waits this long before reconnecting so the two agents don't fight in a reconnect storm. A non-positive value (`--supersede-backoff 0`) makes the agent stop reconnecting after a supersede and log that another agent holds the tunnel.
+
+The per-call wisp broker timeouts on the lease path are configurable so operators can raise the ceilings for heavy images (clone/build/host can take minutes) without recompiling. Each is a `time.ParseDuration` string; a flag overrides its env var.
+
+| Flag | Env var | Default | Bounds |
+| ---- | ------- | ------- | ------ |
+| `--wisp-create-timeout` | `WISP_AGENT_CREATE_TIMEOUT` | `60s` | wisp create-contract call (`lease.create`) |
+| `--wisp-exec-timeout` | `WISP_AGENT_EXEC_TIMEOUT` | `120s` | synchronous wisp exec call (`exec.run`); streaming exec is unaffected |
+| `--wisp-delete-timeout` | `WISP_AGENT_DELETE_TIMEOUT` | `30s` | wisp delete-contract call (`lease.release`) |
+| `--wisp-get-timeout` | `WISP_AGENT_GET_TIMEOUT` | `10s` | wisp get-contract call (TTL poller) |
+
+Streaming exec (`exec.open`) is intentionally not wall-clock bounded and is unaffected by `--wisp-exec-timeout`.
 
 ## Layout
 

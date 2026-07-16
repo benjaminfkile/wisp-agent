@@ -22,6 +22,76 @@ func TestLoadValidWithDefaults(t *testing.T) {
 	if cfg.SupersedeBackoff != DefaultSupersedeBackoff {
 		t.Fatalf("SupersedeBackoff = %s, want default %s", cfg.SupersedeBackoff, DefaultSupersedeBackoff)
 	}
+	if cfg.WispCreateTimeout != DefaultWispCreateTimeout {
+		t.Fatalf("WispCreateTimeout = %s, want default %s", cfg.WispCreateTimeout, DefaultWispCreateTimeout)
+	}
+	if cfg.WispExecTimeout != DefaultWispExecTimeout {
+		t.Fatalf("WispExecTimeout = %s, want default %s", cfg.WispExecTimeout, DefaultWispExecTimeout)
+	}
+	if cfg.WispDeleteTimeout != DefaultWispDeleteTimeout {
+		t.Fatalf("WispDeleteTimeout = %s, want default %s", cfg.WispDeleteTimeout, DefaultWispDeleteTimeout)
+	}
+	if cfg.WispGetTimeout != DefaultWispGetTimeout {
+		t.Fatalf("WispGetTimeout = %s, want default %s", cfg.WispGetTimeout, DefaultWispGetTimeout)
+	}
+}
+
+func TestLoadWispTimeoutFlags(t *testing.T) {
+	cfg, err := Load([]string{
+		"--manager", "wss://m", "--host-token", "ht",
+		"--wisp-create-timeout", "5m",
+		"--wisp-exec-timeout", "10m",
+		"--wisp-delete-timeout", "45s",
+		"--wisp-get-timeout", "15s",
+	})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.WispCreateTimeout != 5*time.Minute {
+		t.Fatalf("WispCreateTimeout = %s, want 5m", cfg.WispCreateTimeout)
+	}
+	if cfg.WispExecTimeout != 10*time.Minute {
+		t.Fatalf("WispExecTimeout = %s, want 10m", cfg.WispExecTimeout)
+	}
+	if cfg.WispDeleteTimeout != 45*time.Second {
+		t.Fatalf("WispDeleteTimeout = %s, want 45s", cfg.WispDeleteTimeout)
+	}
+	if cfg.WispGetTimeout != 15*time.Second {
+		t.Fatalf("WispGetTimeout = %s, want 15s", cfg.WispGetTimeout)
+	}
+}
+
+func TestLoadWispTimeoutEnvFallbackAndFlagPrecedence(t *testing.T) {
+	t.Setenv("WISP_AGENT_CREATE_TIMEOUT", "2m")
+	t.Setenv("WISP_AGENT_EXEC_TIMEOUT", "3m")
+	t.Setenv("WISP_AGENT_DELETE_TIMEOUT", "20s")
+	t.Setenv("WISP_AGENT_GET_TIMEOUT", "5s")
+
+	fromEnv, err := Load([]string{"--manager", "wss://m", "--host-token", "ht"})
+	if err != nil {
+		t.Fatalf("Load with env: %v", err)
+	}
+	if fromEnv.WispCreateTimeout != 2*time.Minute {
+		t.Fatalf("WispCreateTimeout = %s, want 2m from env", fromEnv.WispCreateTimeout)
+	}
+	if fromEnv.WispExecTimeout != 3*time.Minute {
+		t.Fatalf("WispExecTimeout = %s, want 3m from env", fromEnv.WispExecTimeout)
+	}
+	if fromEnv.WispDeleteTimeout != 20*time.Second {
+		t.Fatalf("WispDeleteTimeout = %s, want 20s from env", fromEnv.WispDeleteTimeout)
+	}
+	if fromEnv.WispGetTimeout != 5*time.Second {
+		t.Fatalf("WispGetTimeout = %s, want 5s from env", fromEnv.WispGetTimeout)
+	}
+
+	// A flag on the command line overrides the environment.
+	overridden, err := Load([]string{"--manager", "wss://m", "--host-token", "ht", "--wisp-create-timeout", "9m"})
+	if err != nil {
+		t.Fatalf("Load with flag override: %v", err)
+	}
+	if overridden.WispCreateTimeout != 9*time.Minute {
+		t.Fatalf("WispCreateTimeout = %s, want 9m (flag over env)", overridden.WispCreateTimeout)
+	}
 }
 
 func TestLoadSupersedeBackoffFlagAndEnv(t *testing.T) {
