@@ -52,6 +52,10 @@ type CreateContractRequest struct {
 	Network    string    `json:"network"`
 	Resources  Resources `json:"resources"`
 	Userdata   string    `json:"userdata"`
+	// Isolation is an OPTIONAL isolation level forwarded to wisp verbatim. It is
+	// omitted from the request body entirely when empty, in which case wisp
+	// applies its own default (shared).
+	Isolation string `json:"isolation,omitempty"`
 	// Env is an OPTIONAL, opaque environment map forwarded to wisp verbatim.
 	// It is omitted from the request body entirely when empty/nil.
 	Env map[string]string `json:"env,omitempty"`
@@ -77,6 +81,14 @@ type GetContractResponse struct {
 	ContractID          string `json:"contract_id"`
 	Status              string `json:"status"`
 	TTLSecondsRemaining int    `json:"ttl_seconds_remaining"`
+}
+
+// CapabilitiesResponse is the body from GET /capabilities: the host wisp's
+// supported isolation levels and default. Field names mirror the wisp API
+// (snake_case) and match the wire fields the agent reports upward.
+type CapabilitiesResponse struct {
+	IsolationLevels  []string `json:"isolation_levels"`
+	DefaultIsolation string   `json:"default_isolation"`
 }
 
 // APIError is returned for any non-2xx wisp response. It carries the HTTP status
@@ -130,6 +142,16 @@ func (c *Client) GetContract(ctx context.Context, contractID string) (GetContrac
 	path := "/contracts/" + contractID
 	if err := c.do(ctx, http.MethodGet, path, c.appToken, nil, &out); err != nil {
 		return GetContractResponse{}, err
+	}
+	return out, nil
+}
+
+// GetCapabilities reads the host wisp's isolation capabilities (supported levels
+// and default) using the app token, from its GET /capabilities endpoint.
+func (c *Client) GetCapabilities(ctx context.Context) (CapabilitiesResponse, error) {
+	var out CapabilitiesResponse
+	if err := c.do(ctx, http.MethodGet, "/capabilities", c.appToken, nil, &out); err != nil {
+		return CapabilitiesResponse{}, err
 	}
 	return out, nil
 }

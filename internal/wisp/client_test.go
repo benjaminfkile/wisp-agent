@@ -179,6 +179,79 @@ func TestNon2xxReturnsAPIError(t *testing.T) {
 	}
 }
 
+func TestCreateContractIsolation(t *testing.T) {
+	// isolation present → included in the POST body; absent → omitted entirely
+	// so wisp applies its own default (shared).
+	cases := []struct {
+		name      string
+		isolation string
+		wantKey   string // substring that must appear, "" means isolation must be absent
+		absent    bool
+	}{
+		{name: "present", isolation: "vm", wantKey: `"isolation":"vm"`},
+		{name: "absent", isolation: "", absent: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				gotBody = string(b)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"contract_id":"c1","token":"ct1","status":"ready"}`))
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, "app-token", srv.Client())
+			_, err := c.CreateContract(context.Background(), CreateContractRequest{
+				Image:     "ubuntu:24.04",
+				Isolation: tc.isolation,
+			})
+			if err != nil {
+				t.Fatalf("CreateContract: %v", err)
+			}
+			if tc.absent {
+				if contains(gotBody, `"isolation"`) {
+					t.Fatalf("isolation should be omitted when empty\n got: %s", gotBody)
+				}
+				return
+			}
+			if !contains(gotBody, tc.wantKey) {
+				t.Fatalf("request body missing %s\n got: %s", tc.wantKey, gotBody)
+			}
+		})
+	}
+}
+
+func TestGetCapabilities(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/capabilities" {
+			http.Error(w, "unexpected", http.StatusBadRequest)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"isolation_levels":["shared","vm"],"default_isolation":"shared"}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "app-token", srv.Client())
+	resp, err := c.GetCapabilities(context.Background())
+	if err != nil {
+		t.Fatalf("GetCapabilities: %v", err)
+	}
+	if gotAuth != "Bearer app-token" {
+		t.Fatalf("Authorization = %q, want Bearer app-token", gotAuth)
+	}
+	if len(resp.IsolationLevels) != 2 || resp.IsolationLevels[0] != "shared" || resp.IsolationLevels[1] != "vm" {
+		t.Fatalf("isolation_levels = %+v", resp.IsolationLevels)
+	}
+	if resp.DefaultIsolation != "shared" {
+		t.Fatalf("default_isolation = %q", resp.DefaultIsolation)
+	}
+}
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

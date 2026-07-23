@@ -42,12 +42,20 @@ const (
 // wispImagesTimeout bounds the local wisp GET /images capability probe.
 const wispImagesTimeout = 5 * time.Second
 
+// capabilityFetcher reads the host wisp's isolation capabilities. *wisp.Client
+// satisfies it; tests stub it to exercise the report assembly and fallback.
+type capabilityFetcher interface {
+	GetCapabilities(ctx context.Context) (wisp.CapabilitiesResponse, error)
+}
+
 // Agent bridges one Wisper tunnel to a local wisp instance.
 type Agent struct {
 	cfg     config.Config
 	logger  *slog.Logger
 	handler FrameHandler
 	http    *http.Client
+	// caps reads the host's isolation capabilities for the hello report.
+	caps capabilityFetcher
 
 	// onSession, if set, is invoked with each accepted hello.ack. Used by tests
 	// to observe successful handshakes without exporting connection state.
@@ -88,14 +96,15 @@ func New(cfg config.Config, logger *slog.Logger, opts ...Option) *Agent {
 		logger: logger,
 		http:   &http.Client{Timeout: wispImagesTimeout},
 	}
+	// The wisp client (untimed: wisp calls govern their own timeouts via per-call
+	// contexts) both bridges frames and sources the host capability report.
+	wispClient := wisp.NewClient(cfg.WispURL, cfg.WispToken, &http.Client{})
+	a.caps = wispClient
 	for _, opt := range opts {
 		opt(a)
 	}
 	if a.handler == nil {
-		// Default: bridge inbound tunnel frames to the local wisp broker. wisp
-		// calls govern their own timeouts via per-call contexts, so the client
-		// itself is left untimed.
-		wispClient := wisp.NewClient(cfg.WispURL, cfg.WispToken, &http.Client{})
+		// Default: bridge inbound tunnel frames to the local wisp broker.
 		a.handler = NewBridge(cfg, wispClient, logger)
 	}
 	return a
@@ -253,10 +262,45 @@ func (a *Agent) capacity() tunnel.Capacity {
 	return tunnel.Capacity{MaxLeases: defaultMaxLeases, MaxStreams: defaultMaxStreams}
 }
 
-// buildCapability derives the hello capability from the local wisp broker's
-// GET /images (unauthenticated). If wisp is unreachable it logs a warning and
-// returns a minimal, non-null capability so the handshake still proceeds.
+// buildCapability derives the hello capability from the local wisp broker: the
+// images/limits block comes from GET /images and the isolation block from the
+// capabilities endpoint. Each source degrades independently to a safe default so
+// the handshake still proceeds when wisp is partially unreachable.
 func (a *Agent) buildCapability(ctx context.Context) tunnel.Capability {
+	cap := a.buildImageCapability(ctx)
+	cap.IsolationLevels, cap.DefaultIsolation = a.isolationCapability(ctx)
+	return cap
+}
+
+// isolationCapability reports the host wisp's supported isolation levels and
+// default. If the capability read fails (or returns nothing usable) it falls
+// back to the conservative ["shared"]/"shared" and logs a warning, so the host
+// still advertises the always-available level.
+func (a *Agent) isolationCapability(ctx context.Context) (levels []string, def string) {
+	cctx, cancel := context.WithTimeout(ctx, wispImagesTimeout)
+	defer cancel()
+
+	resp, err := a.caps.GetCapabilities(cctx)
+	if err != nil {
+		a.logger.Warn("wisp capabilities read failed; defaulting isolation to shared", "error", err)
+		return []string{"shared"}, "shared"
+	}
+	if len(resp.IsolationLevels) == 0 {
+		a.logger.Warn("wisp capabilities reported no isolation levels; defaulting to shared")
+		return []string{"shared"}, "shared"
+	}
+	def = resp.DefaultIsolation
+	if def == "" {
+		def = "shared"
+	}
+	return resp.IsolationLevels, def
+}
+
+// buildImageCapability derives the image/limits half of the hello capability
+// from the local wisp broker's GET /images (unauthenticated). If wisp is
+// unreachable it logs a warning and returns a minimal, non-null capability so
+// the handshake still proceeds.
+func (a *Agent) buildImageCapability(ctx context.Context) tunnel.Capability {
 	minimal := tunnel.Capability{
 		Images: []string{},
 		Limits: tunnel.CapabilityLimits{Networks: []string{}},

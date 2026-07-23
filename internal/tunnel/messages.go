@@ -26,6 +26,12 @@ type Capability struct {
 	// empty ("unknown") and the field is dropped from the wire.
 	OS     string           `json:"os,omitempty"`
 	Limits CapabilityLimits `json:"limits"`
+	// IsolationLevels lists the isolation levels this host's wisp can serve
+	// (e.g. ["shared","vm"]); DefaultIsolation is the level wisp applies when a
+	// lease requests none. Sourced from wisp's capabilities endpoint. When that
+	// read fails the agent reports the conservative ["shared"]/"shared".
+	IsolationLevels  []string `json:"isolation_levels"`
+	DefaultIsolation string   `json:"default_isolation"`
 }
 
 // Capacity is the host's advertised lease/stream ceilings.

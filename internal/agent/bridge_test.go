@@ -230,6 +230,49 @@ func TestBridgeLeaseCreateForwardsEnv(t *testing.T) {
 	}
 }
 
+func TestBridgeLeaseCreateForwardsIsolation(t *testing.T) {
+	// isolation on the lease.create frame reaches the CreateContract body; an
+	// omitted isolation is dropped so wisp defaults it to shared.
+	cases := []struct {
+		name      string
+		isolation string
+		absent    bool
+	}{
+		{name: "present", isolation: "vm"},
+		{name: "absent", isolation: "", absent: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := &fakeWisp{}
+			b, srv := newTestBridge(t, fw)
+			defer srv.Close()
+
+			sender := newCaptureSender()
+			env, raw := mustRaw(t, tunnel.LeaseCreate{
+				Envelope:  tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1},
+				LeaseID:   "l1",
+				Image:     "ubuntu:24.04",
+				Isolation: tc.isolation,
+			})
+			b.HandleControl(sender, env, raw)
+			sender.waitFor(t, 2)
+
+			fw.mu.Lock()
+			body := fw.createBody
+			fw.mu.Unlock()
+			if tc.absent {
+				if strings.Contains(body, `"isolation"`) {
+					t.Fatalf("isolation should be omitted when empty\n got: %s", body)
+				}
+				return
+			}
+			if !strings.Contains(body, `"isolation":"vm"`) {
+				t.Fatalf("CreateContract body missing forwarded isolation\n got: %s", body)
+			}
+		})
+	}
+}
+
 func TestBridgeExecRun(t *testing.T) {
 	fw := &fakeWisp{execStdout: "hi\n", execStderr: "warn\n", execExit: 7}
 	b, srv := newTestBridge(t, fw)
