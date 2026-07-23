@@ -7,6 +7,8 @@ The host-side agent for **Wisper**. It runs on a machine that hosts a wisp broke
 
 The agent is deliberately **marketplace-blind**: it speaks only wisp's public API locally and the tunnel protocol upward. All identity, metering, and money live in Wisper.
 
+**Isolation.** The agent is a pass-through for the lease isolation level: it forwards the `isolation` field on the `lease.create` tunnel frame into wisp's `POST /contracts` body (wisp re-validates it as the real security boundary). It also advertises the host's isolation capabilities upward — it reads the effective `isolation_levels` and `default_isolation` from the `isolation` block of wisp's `GET /images` discovery document and reports them in its `hello`/`heartbeat` capability so the marketplace catalog can show what each host can run.
+
 ## Run
 
 ```sh

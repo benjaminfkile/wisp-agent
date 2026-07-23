@@ -83,9 +83,10 @@ type GetContractResponse struct {
 	TTLSecondsRemaining int    `json:"ttl_seconds_remaining"`
 }
 
-// CapabilitiesResponse is the body from GET /capabilities: the host wisp's
-// supported isolation levels and default. Field names mirror the wisp API
-// (snake_case) and match the wire fields the agent reports upward.
+// CapabilitiesResponse holds the host wisp's supported isolation levels and
+// default, read from the `isolation` block of the GET /images discovery document
+// (see GetCapabilities). Field names are the snake_case wire fields the agent
+// reports upward to the manager.
 type CapabilitiesResponse struct {
 	IsolationLevels  []string `json:"isolation_levels"`
 	DefaultIsolation string   `json:"default_isolation"`
@@ -147,7 +148,8 @@ func (c *Client) GetContract(ctx context.Context, contractID string) (GetContrac
 }
 
 // GetCapabilities reads the host wisp's isolation capabilities (supported levels
-// and default) using the app token, from its GET /capabilities endpoint.
+// and default) using the app token, from the `isolation` block of its public
+// GET /images discovery document.
 func (c *Client) GetCapabilities(ctx context.Context) (CapabilitiesResponse, error) {
 	// wisp advertises its EFFECTIVE isolation posture on the public GET /images
 	// discovery document, nested under "isolation" (there is no /capabilities
