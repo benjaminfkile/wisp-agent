@@ -226,13 +226,14 @@ func TestCreateContractIsolation(t *testing.T) {
 func TestGetCapabilities(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/capabilities" {
+		if r.Method != http.MethodGet || r.URL.Path != "/images" {
 			http.Error(w, "unexpected", http.StatusBadRequest)
 			return
 		}
 		gotAuth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"isolation_levels":["shared","vm"],"default_isolation":"shared"}`))
+		// wisp's GET /images discovery document nests isolation posture under "isolation".
+		_, _ = w.Write([]byte(`{"os":"windows","images":["wisp-base"],"default":"wisp-base","isolation":{"supported":["shared","vm"],"default":"shared"}}`))
 	}))
 	defer srv.Close()
 

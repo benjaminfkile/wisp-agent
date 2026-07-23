@@ -149,11 +149,22 @@ func (c *Client) GetContract(ctx context.Context, contractID string) (GetContrac
 // GetCapabilities reads the host wisp's isolation capabilities (supported levels
 // and default) using the app token, from its GET /capabilities endpoint.
 func (c *Client) GetCapabilities(ctx context.Context) (CapabilitiesResponse, error) {
-	var out CapabilitiesResponse
-	if err := c.do(ctx, http.MethodGet, "/capabilities", c.appToken, nil, &out); err != nil {
+	// wisp advertises its EFFECTIVE isolation posture on the public GET /images
+	// discovery document, nested under "isolation" (there is no /capabilities
+	// route). Read it there and map it onto CapabilitiesResponse.
+	var doc struct {
+		Isolation struct {
+			Supported []string `json:"supported"`
+			Default   string   `json:"default"`
+		} `json:"isolation"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/images", c.appToken, nil, &doc); err != nil {
 		return CapabilitiesResponse{}, err
 	}
-	return out, nil
+	return CapabilitiesResponse{
+		IsolationLevels:  doc.Isolation.Supported,
+		DefaultIsolation: doc.Isolation.Default,
+	}, nil
 }
 
 // do performs a single request: it marshals body (when non-nil), sets the bearer
