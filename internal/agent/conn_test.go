@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/benjaminfkile/wisp-agent/internal/tunnel"
+	"github.com/benjaminfkile/wisp-agent/internal/wisp"
 )
 
 // wsURL rewrites an http(s) httptest URL to its ws(s) equivalent.
@@ -245,6 +247,80 @@ func TestAgentBacksOffOnSupersede(t *testing.T) {
 		t.Fatalf("agent hot-reconnected after supersede (handshake %d); expected back-off", n)
 	case <-time.After(1 * time.Second):
 		// Expected: still backing off.
+	}
+}
+
+// stubCaps is a capabilityFetcher whose GetCapabilities returns a fixed response
+// or error, letting the capability-report assembly be tested without a broker.
+type stubCaps struct {
+	resp wisp.CapabilitiesResponse
+	err  error
+}
+
+func (s stubCaps) GetCapabilities(context.Context) (wisp.CapabilitiesResponse, error) {
+	return s.resp, s.err
+}
+
+// TestIsolationCapabilityReported verifies the isolation report is assembled
+// from the wisp capabilities read.
+func TestIsolationCapabilityReported(t *testing.T) {
+	a := New(testConfig(), discardLogger())
+	a.caps = stubCaps{resp: wisp.CapabilitiesResponse{
+		IsolationLevels:  []string{"shared", "vm"},
+		DefaultIsolation: "vm",
+	}}
+
+	levels, def := a.isolationCapability(context.Background())
+	if len(levels) != 2 || levels[0] != "shared" || levels[1] != "vm" {
+		t.Fatalf("isolation levels = %+v", levels)
+	}
+	if def != "vm" {
+		t.Fatalf("default isolation = %q, want vm", def)
+	}
+}
+
+// TestIsolationCapabilityFallback verifies a failed capability read falls back to
+// the conservative ["shared"]/"shared".
+func TestIsolationCapabilityFallback(t *testing.T) {
+	a := New(testConfig(), discardLogger())
+	a.caps = stubCaps{err: errors.New("boom")}
+
+	levels, def := a.isolationCapability(context.Background())
+	if len(levels) != 1 || levels[0] != "shared" {
+		t.Fatalf("fallback isolation levels = %+v, want [shared]", levels)
+	}
+	if def != "shared" {
+		t.Fatalf("fallback default isolation = %q, want shared", def)
+	}
+}
+
+// TestBuildCapabilityIncludesIsolation verifies the hello capability carries the
+// isolation report alongside the image/limits block.
+func TestBuildCapabilityIncludesIsolation(t *testing.T) {
+	wisps := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/images" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"images":["ubuntu:24.04"],"default":"ubuntu:24.04","limits":{"networks":["none"]}}`))
+	}))
+	defer wisps.Close()
+
+	cfg := testConfig()
+	cfg.WispURL = wisps.URL
+	a := New(cfg, discardLogger())
+	a.caps = stubCaps{resp: wisp.CapabilitiesResponse{
+		IsolationLevels:  []string{"shared", "vm"},
+		DefaultIsolation: "shared",
+	}}
+
+	cap := a.buildCapability(context.Background())
+	if len(cap.Images) != 1 {
+		t.Fatalf("images not parsed: %+v", cap)
+	}
+	if len(cap.IsolationLevels) != 2 || cap.DefaultIsolation != "shared" {
+		t.Fatalf("isolation not reported: %+v", cap)
 	}
 }
 
