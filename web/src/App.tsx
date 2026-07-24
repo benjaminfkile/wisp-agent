@@ -1,89 +1,14 @@
 import { useCallback, useEffect, useState } from 'react'
 import Alert from '@mui/material/Alert'
-import Box from '@mui/material/Box'
 import Card from '@mui/material/Card'
 import CardContent from '@mui/material/CardContent'
-import Chip from '@mui/material/Chip'
 import CircularProgress from '@mui/material/CircularProgress'
 import Container from '@mui/material/Container'
 import Stack from '@mui/material/Stack'
 import Typography from '@mui/material/Typography'
-import {
-  fetchConfig,
-  fetchStatus,
-  type Config,
-  type ConnectionStatus,
-  type Status,
-} from './api'
+import { fetchConfig, fetchStatus, type Config, type Status } from './api'
+import Dashboard from './Dashboard'
 import OnboardingWizard from './OnboardingWizard'
-
-const STATUS_COLOR: Record<
-  ConnectionStatus,
-  'default' | 'success' | 'warning' | 'error'
-> = {
-  disconnected: 'default',
-  connecting: 'warning',
-  online: 'success',
-  error: 'error',
-}
-
-function StatusChip({ status }: { status: ConnectionStatus }) {
-  return (
-    <Chip
-      label={status}
-      color={STATUS_COLOR[status] ?? 'default'}
-      size="small"
-      variant="filled"
-    />
-  )
-}
-
-function Field({ label, value }: { label: string; value: string }) {
-  return (
-    <Box>
-      <Typography variant="caption" color="text.secondary" component="div">
-        {label}
-      </Typography>
-      <Typography variant="body1" component="div" sx={{ wordBreak: 'break-all' }}>
-        {value || '—'}
-      </Typography>
-    </Box>
-  )
-}
-
-function StatusView({ status }: { status: Status }) {
-  return (
-    <Card variant="outlined">
-      <CardContent>
-        <Stack spacing={2}>
-          <Stack
-            direction="row"
-            spacing={1}
-            alignItems="center"
-            justifyContent="space-between"
-          >
-            <Typography variant="overline" color="text.secondary">
-              Connection
-            </Typography>
-            <StatusChip status={status.connection.status} />
-          </Stack>
-          <Field label="Manager URL" value={status.managerUrl} />
-          <Field label="Host" value={status.hostName} />
-          <Field
-            label="Local wisp"
-            value={
-              status.wisp.url
-                ? `${status.wisp.url} — ${
-                    status.wisp.reachable ? 'reachable' : 'unreachable'
-                  }`
-                : 'not configured'
-            }
-          />
-        </Stack>
-      </CardContent>
-    </Card>
-  )
-}
 
 export default function App() {
   const [status, setStatus] = useState<Status | null>(null)
@@ -113,9 +38,10 @@ export default function App() {
   }, [reload])
 
   const needsOnboarding = config !== null && !config.hasHostToken
+  const configured = Boolean(status && config && !needsOnboarding)
 
   return (
-    <Container maxWidth="sm" sx={{ py: 6 }}>
+    <Container maxWidth={configured ? 'md' : 'sm'} sx={{ py: 6 }}>
       <Stack spacing={3}>
         <Typography variant="h4" component="h1">
           wisp-agent
@@ -136,8 +62,12 @@ export default function App() {
           </Alert>
         ) : needsOnboarding && config ? (
           <OnboardingWizard config={config} onDone={() => void reload()} />
-        ) : status ? (
-          <StatusView status={status} />
+        ) : status && config ? (
+          <Dashboard
+            status={status}
+            config={config}
+            onReload={() => void reload()}
+          />
         ) : null}
       </Stack>
     </Container>

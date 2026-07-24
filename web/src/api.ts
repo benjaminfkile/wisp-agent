@@ -178,6 +178,96 @@ export async function connect(base: string = apiBase()): Promise<Connection> {
   return requestJSON<Connection>(`${base}/connect`, { ...JSON_POST })
 }
 
+/** Pause the tunnel via POST /api/disconnect; returns the new state. */
+export async function disconnect(base: string = apiBase()): Promise<Connection> {
+  return requestJSON<Connection>(`${base}/disconnect`, { ...JSON_POST })
+}
+
+/**
+ * Sever this host via POST /api/deregister: the agent disconnects and clears its
+ * stored agent token, flipping `hasHostToken` back to false (the panel then
+ * re-gates to the onboarding wizard). Returns the updated config projection.
+ */
+export async function deregister(base: string = apiBase()): Promise<Config> {
+  return requestJSON<Config>(`${base}/deregister`, { ...JSON_POST })
+}
+
+/**
+ * One active lease as reported by GET /api/leases (the agent.LeaseInfo wire
+ * shape). `startedAt`/`expiresAt` are RFC3339 timestamps; a zero `expiresAt`
+ * (Go's zero time) means the lease carried no positive TTL.
+ */
+export interface LeaseInfo {
+  leaseId: string
+  wispContractId: string
+  image?: string
+  isolation?: string
+  startedAt: string
+  expiresAt: string
+}
+
+/** Fetch GET /api/leases: the agent's currently tracked active leases. */
+export async function fetchLeases(
+  base: string = apiBase(),
+): Promise<LeaseInfo[]> {
+  return requestJSON<LeaseInfo[]>(`${base}/leases`)
+}
+
+/** The POST /api/leases/{id}/stop success body. */
+export interface StopLeaseResult {
+  leaseId: string
+  status: string
+}
+
+/**
+ * Stop one lease via POST /api/leases/{id}/stop (the normal release path — the
+ * manager is notified). Throws with the server message on failure (404 for an
+ * unknown lease).
+ */
+export async function stopLease(
+  leaseId: string,
+  base: string = apiBase(),
+): Promise<StopLeaseResult> {
+  return requestJSON<StopLeaseResult>(
+    `${base}/leases/${encodeURIComponent(leaseId)}/stop`,
+    { ...JSON_POST },
+  )
+}
+
+/** The POST /api/leases/stop-all success body: how many leases were stopped. */
+export interface StopAllResult {
+  stopped: number
+}
+
+/** Stop every active lease via POST /api/leases/stop-all. */
+export async function stopAllLeases(
+  base: string = apiBase(),
+): Promise<StopAllResult> {
+  return requestJSON<StopAllResult>(`${base}/leases/stop-all`, { ...JSON_POST })
+}
+
+/**
+ * The host identity + container capabilities from GET /api/host: name/id plus the
+ * container OS mode, supported isolation levels, and images the local wisp
+ * advertises. `isolationLevels`/`images` are always arrays (possibly empty when
+ * wisp is unreachable, in which case `wisp.reachable` is false).
+ */
+export interface HostInfo {
+  hostName: string
+  hostId: string
+  containerOs: string
+  isolationLevels: string[]
+  defaultIsolation: string
+  images: string[]
+  defaultImage?: string
+  wisp: WispStatus
+}
+
+/** Fetch GET /api/host: the host-identity card's data. */
+export async function fetchHost(base: string = apiBase()): Promise<HostInfo> {
+  return requestJSON<HostInfo>(`${base}/host`)
+}
+
 /** The two ways step 2 of the wizard connects a host. */
 export type ConnectMethod = 'apiKey' | 'token'
 
