@@ -53,6 +53,10 @@ All routes live under the token prefix:
 | `POST /api/token` | `{hostToken}` → store a pasted agent token |
 | `POST /api/connect` / `POST /api/disconnect` | drive the connection supervisor |
 | `POST /api/deregister` | disconnect and clear the stored host token |
+| `GET  /api/leases` | active leases the agent holds (from the bridge; empty when disconnected or none) — `leaseId`, `wispContractId`, `image?`, `isolation?`, `startedAt`, `expiresAt` |
+| `POST /api/leases/{leaseId}/stop` | release one lease through the normal release path (wisp `DeleteContract` + upward `lease.ended`), never a raw kill; `404` for an unknown lease |
+| `POST /api/leases/stop-all` | release every active lease via the same path → `{stopped}` |
+| `GET  /api/host` | host identity + container OS mode, supported isolation levels, and images from local wisp `GET /images` |
 
 Secrets (the host/agent token, the wisp token, the registration API key) are never echoed in a response body and never written to a log line. Config edits and registration persist through the same JSON config file used at startup, so a manager URL, token, or wisp setting changed via the control API takes effect on the next connect.
 

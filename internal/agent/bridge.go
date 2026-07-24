@@ -20,11 +20,38 @@ const (
 	leasePollInterval = 30 * time.Second
 )
 
+// ErrLeaseNotFound is returned by StopLease when the given lease id is not
+// currently tracked (already ended, expired, or never created). The control API
+// maps it to a 404.
+var ErrLeaseNotFound = errors.New("agent: lease not found")
+
 // leaseState is the bridge's record of one live lease → wisp contract mapping.
 type leaseState struct {
 	contractID    string
 	contractToken string
 	status        string
+	// image/isolation are copied from the originating lease.create so the control
+	// API can enrich its lease listing. They may be empty when the request omitted
+	// them (wisp then applied its own default).
+	image     string
+	isolation string
+	// startedAt is when the lease was accepted; expiresAt is startedAt+TTL (zero
+	// when the lease.create carried no positive TTL).
+	startedAt time.Time
+	expiresAt time.Time
+}
+
+// LeaseInfo is one active lease as surfaced by the bridge to the control API. It
+// is the richer, operator-facing view of a tracked lease (the tunnel-facing
+// projection is tunnel.LeaseStatus). Its JSON tags are the control API wire
+// shape.
+type LeaseInfo struct {
+	LeaseID        string    `json:"leaseId"`
+	WispContractID string    `json:"wispContractId"`
+	Image          string    `json:"image,omitempty"`
+	Isolation      string    `json:"isolation,omitempty"`
+	StartedAt      time.Time `json:"startedAt"`
+	ExpiresAt      time.Time `json:"expiresAt"`
 }
 
 // leaseReporter is the optional interface a FrameHandler implements to supply the
@@ -198,11 +225,20 @@ func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {
 		return
 	}
 
+	startedAt := time.Now()
+	var expiresAt time.Time
+	if msg.TTLSeconds > 0 {
+		expiresAt = startedAt.Add(time.Duration(msg.TTLSeconds) * time.Second)
+	}
 	b.mu.Lock()
 	b.leases[msg.LeaseID] = &leaseState{
 		contractID:    resp.ContractID,
 		contractToken: resp.Token,
 		status:        resp.Status,
+		image:         msg.Image,
+		isolation:     msg.Isolation,
+		startedAt:     startedAt,
+		expiresAt:     expiresAt,
 	}
 	b.mu.Unlock()
 
@@ -235,19 +271,69 @@ func (b *Bridge) handleExecRun(sender FrameSender, msg tunnel.ExecRun) {
 }
 
 func (b *Bridge) handleLeaseRelease(sender FrameSender, msg tunnel.LeaseRelease) {
+	ctx, cancel := context.WithTimeout(context.Background(), b.deleteTimeout)
+	defer cancel()
+	// The manager initiated this release, so the tunnel reply is the rid-correlated
+	// lease.released below; an unknown lease is not an error on this path (it may
+	// have already expired), so the not-found result is ignored.
+	_ = b.releaseLease(ctx, msg.LeaseID)
+	b.send(sender, tunnel.NewLeaseReleased(msg.Rid, msg.LeaseID))
+}
+
+// releaseLease is the single teardown path shared by the tunnel's lease.release
+// handler, the control API's stop endpoints, and StopAllLeases: it drops the
+// lease from the active set and deletes its wisp contract with the same
+// per-contract-token DeleteContract call. It never raw-kills the container. A
+// DeleteContract failure is logged but not surfaced (the lease is untracked
+// regardless, matching the long-standing lease.release behavior); an untracked
+// lease returns ErrLeaseNotFound. It does not emit any tunnel frame — callers
+// decide which one (lease.released for the tunnel path, lease.ended for control).
+func (b *Bridge) releaseLease(ctx context.Context, leaseID string) error {
 	b.mu.Lock()
-	ls, ok := b.leases[msg.LeaseID]
-	delete(b.leases, msg.LeaseID)
+	ls, ok := b.leases[leaseID]
+	delete(b.leases, leaseID)
+	b.mu.Unlock()
+	if !ok {
+		return ErrLeaseNotFound
+	}
+	if err := b.wisp.DeleteContract(ctx, ls.contractID, ls.contractToken); err != nil {
+		b.logger.Warn("lease release wisp delete failed", "leaseId", leaseID, "error", err)
+	}
+	return nil
+}
+
+// StopLease releases leaseID through the shared release path and notifies the
+// manager with an unsolicited lease.ended — the same upward signal a TTL expiry
+// sends — so operator-initiated stops flow through exactly the tunnel's normal
+// release machinery rather than a raw kill. It returns ErrLeaseNotFound when the
+// lease is not tracked.
+func (b *Bridge) StopLease(ctx context.Context, leaseID string) error {
+	if err := b.releaseLease(ctx, leaseID); err != nil {
+		return err
+	}
+	if s := b.activeSender(); s != nil {
+		b.send(s, tunnel.NewLeaseEnded(leaseID, "stopped"))
+	}
+	return nil
+}
+
+// StopAllLeases stops every currently tracked lease via StopLease and returns the
+// number successfully stopped. Each stop notifies the manager via lease.ended.
+func (b *Bridge) StopAllLeases(ctx context.Context) int {
+	b.mu.Lock()
+	ids := make([]string, 0, len(b.leases))
+	for id := range b.leases {
+		ids = append(ids, id)
+	}
 	b.mu.Unlock()
 
-	if ok {
-		ctx, cancel := context.WithTimeout(context.Background(), b.deleteTimeout)
-		defer cancel()
-		if err := b.wisp.DeleteContract(ctx, ls.contractID, ls.contractToken); err != nil {
-			b.logger.Warn("lease.release wisp delete failed", "leaseId", msg.LeaseID, "error", err)
+	stopped := 0
+	for _, id := range ids {
+		if err := b.StopLease(ctx, id); err == nil {
+			stopped++
 		}
 	}
-	b.send(sender, tunnel.NewLeaseReleased(msg.Rid, msg.LeaseID))
+	return stopped
 }
 
 // Leases returns the current lease list for host.heartbeat frames.
@@ -260,6 +346,27 @@ func (b *Bridge) Leases() []tunnel.LeaseStatus {
 			LeaseID:        id,
 			WispContractID: ls.contractID,
 			Status:         ls.status,
+		})
+	}
+	return out
+}
+
+// ActiveLeases returns the operator-facing view of every currently tracked lease,
+// enriched with the image/isolation/timestamps the bridge recorded at
+// lease.create. The order is unspecified. It is the source of truth for the
+// control API's GET /api/leases (wisp has no list endpoint).
+func (b *Bridge) ActiveLeases() []LeaseInfo {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]LeaseInfo, 0, len(b.leases))
+	for id, ls := range b.leases {
+		out = append(out, LeaseInfo{
+			LeaseID:        id,
+			WispContractID: ls.contractID,
+			Image:          ls.image,
+			Isolation:      ls.isolation,
+			StartedAt:      ls.startedAt,
+			ExpiresAt:      ls.expiresAt,
 		})
 	}
 	return out

@@ -22,6 +22,13 @@ import (
 	"github.com/benjaminfkile/wisp-agent/internal/control"
 )
 
+// compile-time assertion that the reloadable supervisor satisfies both control
+// interfaces it is wired into.
+var (
+	_ control.Supervisor  = (*reloadableSupervisor)(nil)
+	_ control.LeaseSource = (*reloadableSupervisor)(nil)
+)
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
@@ -49,8 +56,10 @@ func main() {
 	store := control.NewStore(fc, config.Save)
 	sup := newReloadableSupervisor(cfg, store, logger)
 
-	// Serve the loopback control API for the process lifetime.
-	ctrl := control.New(store, sup, nil, logger)
+	// Serve the loopback control API for the process lifetime. The supervisor is
+	// also the live-lease source: it forwards to whichever bridge the current
+	// tunnel session built.
+	ctrl := control.New(store, sup, sup, nil, logger)
 	go func() {
 		if err := ctrl.ListenAndServe(cfg.ControlPort); err != nil {
 			logger.Error("control server exited", "error", err)
@@ -80,6 +89,7 @@ type reloadableSupervisor struct {
 
 	mu      sync.Mutex
 	sup     *agent.Supervisor
+	bridge  *agent.Bridge
 	running bool
 }
 
@@ -88,8 +98,9 @@ func newReloadableSupervisor(base config.Config, store *control.Store, logger *s
 }
 
 // build assembles a fresh Supervisor from the base (flag/env) config overlaid
-// with the current persisted config values.
-func (r *reloadableSupervisor) build() *agent.Supervisor {
+// with the current persisted config values, and returns the wisp bridge it
+// installed so the control API can reach the session's live lease state.
+func (r *reloadableSupervisor) build() (*agent.Supervisor, *agent.Bridge) {
 	cfg := r.base
 	fc := r.store.Snapshot()
 	if fc.ManagerURL != "" {
@@ -107,14 +118,16 @@ func (r *reloadableSupervisor) build() *agent.Supervisor {
 	if fc.HostName != "" {
 		cfg.HostName = fc.HostName
 	}
-	return agent.NewSupervisor(agent.New(cfg, r.logger), r.logger)
+	a := agent.New(cfg, r.logger)
+	bridge, _ := a.Handler().(*agent.Bridge)
+	return agent.NewSupervisor(a, r.logger), bridge
 }
 
 func (r *reloadableSupervisor) Start() {
 	r.mu.Lock()
 	if !r.running {
 		// Rebuild from current config on each fresh connect.
-		r.sup = r.build()
+		r.sup, r.bridge = r.build()
 		r.running = true
 	}
 	sup := r.sup
@@ -126,10 +139,50 @@ func (r *reloadableSupervisor) Stop() {
 	r.mu.Lock()
 	sup := r.sup
 	r.running = false
+	r.bridge = nil
 	r.mu.Unlock()
 	if sup != nil {
 		sup.Stop()
 	}
+}
+
+// currentBridge returns the bridge of the running session, or nil when the tunnel
+// is stopped. It gates the lease-source methods so a disconnected agent reports
+// no leases.
+func (r *reloadableSupervisor) currentBridge() *agent.Bridge {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.running {
+		return nil
+	}
+	return r.bridge
+}
+
+// ActiveLeases reports the running session's tracked leases (empty when stopped).
+func (r *reloadableSupervisor) ActiveLeases() []agent.LeaseInfo {
+	b := r.currentBridge()
+	if b == nil {
+		return nil
+	}
+	return b.ActiveLeases()
+}
+
+// StopLease releases one lease through the bridge's normal release path.
+func (r *reloadableSupervisor) StopLease(ctx context.Context, leaseID string) error {
+	b := r.currentBridge()
+	if b == nil {
+		return agent.ErrLeaseNotFound
+	}
+	return b.StopLease(ctx, leaseID)
+}
+
+// StopAllLeases stops every tracked lease through the bridge's normal release path.
+func (r *reloadableSupervisor) StopAllLeases(ctx context.Context) int {
+	b := r.currentBridge()
+	if b == nil {
+		return 0
+	}
+	return b.StopAllLeases(ctx)
 }
 
 func (r *reloadableSupervisor) State() agent.State {
