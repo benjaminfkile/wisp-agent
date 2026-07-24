@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -157,8 +158,9 @@ func TestValidateRejectsNonPositivePing(t *testing.T) {
 func isolateConfigHome(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir) // Linux
+	t.Setenv("HOME", dir)            // macOS (~/Library/Application Support)
+	t.Setenv("AppData", dir)         // Windows (os.UserConfigDir reads %AppData%)
 }
 
 func TestSaveLoadFileRoundTrip(t *testing.T) {
@@ -193,8 +195,12 @@ func TestSaveLoadFileRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat config: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0600 {
-		t.Fatalf("config file perm = %v, want 0600", perm)
+	// Windows maps Go's 0600 to 0666 (NTFS has no Unix perm bits), so only
+	// assert the exact Unix permission on non-Windows platforms.
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0600 {
+			t.Fatalf("config file perm = %v, want 0600", perm)
+		}
 	}
 }
 
