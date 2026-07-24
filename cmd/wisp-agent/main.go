@@ -1,6 +1,10 @@
 // Command wisp-agent dials the Wisper manager tunnel and bridges it to a local
 // wisp broker, so a host can rent its wisp instance on the Wisper marketplace.
 //
+// Alongside the tunnel it serves a loopback control API (internal/control) that a
+// local browser UI and scripts drive to configure the agent and connect or
+// disconnect the tunnel at runtime. Both run for the process lifetime.
+//
 // See docs/DESIGN.md §5 and docs/TUNNEL.md in the wisper-api repo for the design.
 package main
 
@@ -9,10 +13,13 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/benjaminfkile/wisp-agent/internal/agent"
 	"github.com/benjaminfkile/wisp-agent/internal/config"
+	"github.com/benjaminfkile/wisp-agent/internal/control"
 )
 
 func main() {
@@ -36,7 +43,19 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	sup := agent.NewSupervisor(agent.New(cfg, logger), logger)
+	// The store is the single source of truth for the mutable, persisted config
+	// (manager URL, tokens, host name). The control server writes through it and
+	// the supervisor reads from it on every (re)connect.
+	store := control.NewStore(fc, config.Save)
+	sup := newReloadableSupervisor(cfg, store, logger)
+
+	// Serve the loopback control API for the process lifetime.
+	ctrl := control.New(store, sup, nil, logger)
+	go func() {
+		if err := ctrl.ListenAndServe(cfg.ControlPort); err != nil {
+			logger.Error("control server exited", "error", err)
+		}
+	}()
 
 	if cfg.HostToken != "" {
 		sup.Start()
@@ -47,4 +66,78 @@ func main() {
 	<-ctx.Done()
 	sup.Stop()
 	logger.Info("wisp-agent stopped")
+}
+
+// reloadableSupervisor adapts the runtime config store to the control server's
+// Supervisor interface. Each time it starts a disconnected tunnel it rebuilds the
+// underlying agent from the current persisted config, so a manager URL, host
+// token, or wisp setting changed through the control API takes effect on the next
+// connect without restarting the process.
+type reloadableSupervisor struct {
+	base   config.Config
+	store  *control.Store
+	logger *slog.Logger
+
+	mu      sync.Mutex
+	sup     *agent.Supervisor
+	running bool
+}
+
+func newReloadableSupervisor(base config.Config, store *control.Store, logger *slog.Logger) *reloadableSupervisor {
+	return &reloadableSupervisor{base: base, store: store, logger: logger}
+}
+
+// build assembles a fresh Supervisor from the base (flag/env) config overlaid
+// with the current persisted config values.
+func (r *reloadableSupervisor) build() *agent.Supervisor {
+	cfg := r.base
+	fc := r.store.Snapshot()
+	if fc.ManagerURL != "" {
+		cfg.ManagerURL = fc.ManagerURL
+	}
+	if fc.HostToken != "" {
+		cfg.HostToken = fc.HostToken
+	}
+	if fc.WispURL != "" {
+		cfg.WispURL = fc.WispURL
+	}
+	if fc.WispToken != "" {
+		cfg.WispToken = fc.WispToken
+	}
+	if fc.HostName != "" {
+		cfg.HostName = fc.HostName
+	}
+	return agent.NewSupervisor(agent.New(cfg, r.logger), r.logger)
+}
+
+func (r *reloadableSupervisor) Start() {
+	r.mu.Lock()
+	if !r.running {
+		// Rebuild from current config on each fresh connect.
+		r.sup = r.build()
+		r.running = true
+	}
+	sup := r.sup
+	r.mu.Unlock()
+	sup.Start()
+}
+
+func (r *reloadableSupervisor) Stop() {
+	r.mu.Lock()
+	sup := r.sup
+	r.running = false
+	r.mu.Unlock()
+	if sup != nil {
+		sup.Stop()
+	}
+}
+
+func (r *reloadableSupervisor) State() agent.State {
+	r.mu.Lock()
+	sup := r.sup
+	r.mu.Unlock()
+	if sup == nil {
+		return agent.State{Status: agent.StatusDisconnected, Since: time.Now()}
+	}
+	return sup.State()
 }

@@ -19,7 +19,7 @@ wisp-agent \
   --wisp-token <local wisp app token>
 ```
 
-Every flag also reads a `WISP_AGENT_*` environment variable (`WISP_AGENT_MANAGER`, `WISP_AGENT_HOST_TOKEN`, `WISP_AGENT_WISP_URL`, `WISP_AGENT_WISP_TOKEN`, `WISP_AGENT_SUPERSEDE_BACKOFF`, `WISP_AGENT_CREATE_TIMEOUT`, `WISP_AGENT_EXEC_TIMEOUT`, `WISP_AGENT_DELETE_TIMEOUT`, `WISP_AGENT_GET_TIMEOUT`); a flag on the command line overrides the environment. `--ping-interval` defaults to 30s (tunnel keepalive).
+Every flag also reads a `WISP_AGENT_*` environment variable (`WISP_AGENT_MANAGER`, `WISP_AGENT_HOST_TOKEN`, `WISP_AGENT_WISP_URL`, `WISP_AGENT_WISP_TOKEN`, `WISP_AGENT_SUPERSEDE_BACKOFF`, `WISP_AGENT_CREATE_TIMEOUT`, `WISP_AGENT_EXEC_TIMEOUT`, `WISP_AGENT_DELETE_TIMEOUT`, `WISP_AGENT_GET_TIMEOUT`, `WISP_AGENT_CONTROL_PORT`); a flag on the command line overrides the environment. `--ping-interval` defaults to 30s (tunnel keepalive) and `--control-port` to 4600 (the loopback control server, see below).
 
 `--supersede-backoff` (default 5m) controls how the agent reacts when the manager closes the tunnel because another connection superseded it — i.e. two agents share a host token. Ordinary network drops reconnect fast, but a supersede close waits this long before reconnecting so the two agents don't fight in a reconnect storm. A non-positive value (`--supersede-backoff 0`) makes the agent stop reconnecting after a supersede and log that another agent holds the tunnel.
 
@@ -34,13 +34,37 @@ The per-call wisp broker timeouts on the lease path are configurable so operator
 
 Streaming exec (`exec.open`) is intentionally not wall-clock bounded and is unaffected by `--wisp-exec-timeout`.
 
+## Control server
+
+Alongside the tunnel the agent runs a **loopback control API** (stdlib `net/http` only, no web framework) that a local browser UI (added later) and scripts drive to configure the agent and connect/disconnect at runtime. It binds `127.0.0.1` on `--control-port` (default `4600`) — **never** `0.0.0.0` — and generates a random URL-path token at startup that prefixes every `/api` route, so other local processes/users can't reach it by guessing the port. The full base URL (including the token) is logged once at startup:
+
+```
+control server listening  url=http://127.0.0.1:4600/<token>
+```
+
+All routes live under the token prefix:
+
+| Method + path | Purpose |
+| ------------- | ------- |
+| `GET  /api/status` | connection state + manager URL + host name/id + local wisp reachability |
+| `GET  /api/config` | current config; **never** the raw host/wisp token — only `hasHostToken`/`hasWispToken` booleans |
+| `POST /api/config` | patch manager URL / wisp URL / wisp token / host name (validated, persisted) |
+| `POST /api/register` | `{apiKey, name?, label?}` → self-register via manager `POST /v1/hosts`, store the returned agent token, return the created host id |
+| `POST /api/token` | `{hostToken}` → store a pasted agent token |
+| `POST /api/connect` / `POST /api/disconnect` | drive the connection supervisor |
+| `POST /api/deregister` | disconnect and clear the stored host token |
+
+Secrets (the host/agent token, the wisp token, the registration API key) are never echoed in a response body and never written to a log line. Config edits and registration persist through the same JSON config file used at startup, so a manager URL, token, or wisp setting changed via the control API takes effect on the next connect.
+
 ## Layout
 
 ```
-cmd/wisp-agent/        entrypoint (flags → config → agent)
-internal/config/       flag/env config + validation
+cmd/wisp-agent/        entrypoint (flags → config → agent + control server)
+internal/config/       flag/env/file config + validation
 internal/tunnel/       tunnel wire types: control-frame constants + binary-frame codec (docs/TUNNEL.md)
-internal/agent/        the dial + bridge lifecycle
+internal/agent/        the dial + bridge lifecycle + connection supervisor
+internal/control/      loopback control HTTP server (config/status/connect/register API)
+internal/manager/      tiny manager REST client (self-register via POST /v1/hosts)
 ```
 
 ## Develop
