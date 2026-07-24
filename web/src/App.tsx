@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import Alert from '@mui/material/Alert'
 import Box from '@mui/material/Box'
 import Card from '@mui/material/Card'
@@ -8,7 +8,14 @@ import CircularProgress from '@mui/material/CircularProgress'
 import Container from '@mui/material/Container'
 import Stack from '@mui/material/Stack'
 import Typography from '@mui/material/Typography'
-import { fetchStatus, type ConnectionStatus, type Status } from './api'
+import {
+  fetchConfig,
+  fetchStatus,
+  type Config,
+  type ConnectionStatus,
+  type Status,
+} from './api'
+import OnboardingWizard from './OnboardingWizard'
 
 const STATUS_COLOR: Record<
   ConnectionStatus,
@@ -44,32 +51,68 @@ function Field({ label, value }: { label: string; value: string }) {
   )
 }
 
+function StatusView({ status }: { status: Status }) {
+  return (
+    <Card variant="outlined">
+      <CardContent>
+        <Stack spacing={2}>
+          <Stack
+            direction="row"
+            spacing={1}
+            alignItems="center"
+            justifyContent="space-between"
+          >
+            <Typography variant="overline" color="text.secondary">
+              Connection
+            </Typography>
+            <StatusChip status={status.connection.status} />
+          </Stack>
+          <Field label="Manager URL" value={status.managerUrl} />
+          <Field label="Host" value={status.hostName} />
+          <Field
+            label="Local wisp"
+            value={
+              status.wisp.url
+                ? `${status.wisp.url} — ${
+                    status.wisp.reachable ? 'reachable' : 'unreachable'
+                  }`
+                : 'not configured'
+            }
+          />
+        </Stack>
+      </CardContent>
+    </Card>
+  )
+}
+
 export default function App() {
   const [status, setStatus] = useState<Status | null>(null)
+  const [config, setConfig] = useState<Config | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
 
-  useEffect(() => {
-    let cancelled = false
-    fetchStatus()
-      .then((s) => {
-        if (!cancelled) {
-          setStatus(s)
-          setError(null)
-        }
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) {
-          setError(e instanceof Error ? e.message : String(e))
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => {
-      cancelled = true
+  // Load both status and config. `config.hasHostToken` is the gate: while it is
+  // false the agent is unconfigured and the onboarding wizard runs; once a token
+  // is stored the gate flips and the wizard never shows again.
+  const reload = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [s, c] = await Promise.all([fetchStatus(), fetchConfig()])
+      setStatus(s)
+      setConfig(c)
+      setError(null)
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
     }
   }, [])
+
+  useEffect(() => {
+    void reload()
+  }, [reload])
+
+  const needsOnboarding = config !== null && !config.hasHostToken
 
   return (
     <Container maxWidth="sm" sx={{ py: 6 }}>
@@ -78,46 +121,24 @@ export default function App() {
           wisp-agent
         </Typography>
 
-        <Card variant="outlined">
-          <CardContent>
-            {loading ? (
+        {loading ? (
+          <Card variant="outlined">
+            <CardContent>
               <Stack direction="row" spacing={2} alignItems="center">
                 <CircularProgress size={20} />
-                <Typography>Loading status…</Typography>
+                <Typography>Loading…</Typography>
               </Stack>
-            ) : error ? (
-              <Alert severity="error">
-                Could not reach the agent control API: {error}
-              </Alert>
-            ) : status ? (
-              <Stack spacing={2}>
-                <Stack
-                  direction="row"
-                  spacing={1}
-                  alignItems="center"
-                  justifyContent="space-between"
-                >
-                  <Typography variant="overline" color="text.secondary">
-                    Connection
-                  </Typography>
-                  <StatusChip status={status.connection.status} />
-                </Stack>
-                <Field label="Manager URL" value={status.managerUrl} />
-                <Field label="Host" value={status.hostName} />
-                <Field
-                  label="Local wisp"
-                  value={
-                    status.wisp.url
-                      ? `${status.wisp.url} — ${
-                          status.wisp.reachable ? 'reachable' : 'unreachable'
-                        }`
-                      : 'not configured'
-                  }
-                />
-              </Stack>
-            ) : null}
-          </CardContent>
-        </Card>
+            </CardContent>
+          </Card>
+        ) : error ? (
+          <Alert severity="error">
+            Could not reach the agent control API: {error}
+          </Alert>
+        ) : needsOnboarding && config ? (
+          <OnboardingWizard config={config} onDone={() => void reload()} />
+        ) : status ? (
+          <StatusView status={status} />
+        ) : null}
       </Stack>
     </Container>
   )
