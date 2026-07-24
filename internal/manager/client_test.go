@@ -141,3 +141,35 @@ func mapKeys(m map[string]any) []string {
 	}
 	return ks
 }
+
+func TestTunnelURL(t *testing.T) {
+	cases := []struct {
+		name, in, want string
+		wantErr        bool
+	}{
+		{"http base", "http://example.com", "ws://example.com/agent", false},
+		{"https base", "https://example.com", "wss://example.com/agent", false},
+		{"http base with port", "http://127.0.0.1:8090", "ws://127.0.0.1:8090/agent", false},
+		{"ws agent tunnel passthrough", "ws://example.com/agent", "ws://example.com/agent", false},
+		{"wss with port and path", "wss://mgr.example.com:8443/agent", "wss://mgr.example.com:8443/agent", false},
+		{"empty", "", "", true},
+		{"bad scheme", "ftp://example.com", "", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := TunnelURL(c.in)
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("TunnelURL(%q): want error, got %q", c.in, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("TunnelURL(%q): %v", c.in, err)
+			}
+			if got != c.want {
+				t.Fatalf("TunnelURL(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}

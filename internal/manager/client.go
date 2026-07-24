@@ -65,6 +65,35 @@ func RESTBase(managerURL string) (string, error) {
 	return scheme + "://" + u.Host, nil
 }
 
+// TunnelURL derives the manager's WebSocket tunnel URL (ws(s)://host[:port]/agent)
+// from a configured manager URL. The manager URL may be supplied either as an
+// http(s) base or as the ws(s) .../agent tunnel URL, so http is mapped to ws and
+// https to wss; any supplied path is normalized to "/agent". It is the inverse of
+// RESTBase so the same configured value drives both registration and the dial.
+func TunnelURL(managerURL string) (string, error) {
+	raw := strings.TrimSpace(managerURL)
+	if raw == "" {
+		return "", fmt.Errorf("manager: manager URL is not configured")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("manager: parse manager URL: %w", err)
+	}
+	var scheme string
+	switch strings.ToLower(u.Scheme) {
+	case "http", "ws":
+		scheme = "ws"
+	case "https", "wss":
+		scheme = "wss"
+	default:
+		return "", fmt.Errorf("manager: unsupported manager URL scheme %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("manager: manager URL has no host")
+	}
+	return scheme + "://" + u.Host + "/agent", nil
+}
+
 // RegisterRequest is the POST /v1/hosts request body. Name and Label are
 // optional descriptive fields; the API key travels in the Authorization header,
 // never the body.

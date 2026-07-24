@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/benjaminfkile/wisp-agent/internal/config"
+	"github.com/benjaminfkile/wisp-agent/internal/manager"
 	"github.com/benjaminfkile/wisp-agent/internal/tunnel"
 	"github.com/benjaminfkile/wisp-agent/internal/version"
 	"github.com/benjaminfkile/wisp-agent/internal/wisp"
@@ -230,7 +231,14 @@ func (a *Agent) runOnce(ctx context.Context) (handshaked bool, err error) {
 		a.onConnecting()
 	}
 
-	ws, err := dial(ctx, a.cfg.ManagerURL, a.cfg.HostToken)
+	// The configured manager URL may be an http(s) REST base (as the control
+	// panel stores it) or the ws(s) .../agent tunnel URL; derive the tunnel URL
+	// for the dial (the inverse of manager.RESTBase used for registration).
+	tunnelURL, err := manager.TunnelURL(a.cfg.ManagerURL)
+	if err != nil {
+		return false, err
+	}
+	ws, err := dial(ctx, tunnelURL, a.cfg.HostToken)
 	if err != nil {
 		return false, err
 	}
