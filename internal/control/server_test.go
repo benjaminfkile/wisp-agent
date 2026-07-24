@@ -2,6 +2,7 @@ package control
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -66,10 +67,16 @@ func memStore(fc config.FileConfig) (*Store, *config.FileConfig) {
 // captures every log line so tests can assert no secret is logged.
 func testServer(t *testing.T, fc config.FileConfig, sup Supervisor) (*Server, *httptest.Server, *config.FileConfig, *bytes.Buffer) {
 	t.Helper()
+	return testServerWithLeases(t, fc, sup, nil)
+}
+
+// testServerWithLeases is testServer with an explicit LeaseSource injected.
+func testServerWithLeases(t *testing.T, fc config.FileConfig, sup Supervisor, leases LeaseSource) (*Server, *httptest.Server, *config.FileConfig, *bytes.Buffer) {
+	t.Helper()
 	store, saved := memStore(fc)
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
-	srv := New(store, sup, manager.NewClient(nil), logger)
+	srv := New(store, sup, leases, manager.NewClient(nil), logger)
 	hs := httptest.NewServer(srv.Handler())
 	t.Cleanup(hs.Close)
 	return srv, hs, saved, &logBuf
@@ -392,6 +399,203 @@ func TestMethodNotAllowed(t *testing.T) {
 	resp, _ := doJSON(t, http.MethodPost, hs.URL+srv.PathPrefix()+"/api/status", nil)
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("POST /api/status = %d, want 405", resp.StatusCode)
+	}
+}
+
+// stubLeases is an in-memory LeaseSource recording the release calls the control
+// API drives, so tests can assert stops flow through the normal release path.
+type stubLeases struct {
+	mu       sync.Mutex
+	active   []agent.LeaseInfo
+	stopped  []string
+	stopAll  int
+	notFound bool
+}
+
+func (s *stubLeases) ActiveLeases() []agent.LeaseInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active
+}
+
+func (s *stubLeases) StopLease(_ context.Context, leaseID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.notFound {
+		return agent.ErrLeaseNotFound
+	}
+	s.stopped = append(s.stopped, leaseID)
+	return nil
+}
+
+func (s *stubLeases) StopAllLeases(_ context.Context) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopAll++
+	return len(s.active)
+}
+
+func TestListLeasesReturnsTrackedLeases(t *testing.T) {
+	ls := &stubLeases{active: []agent.LeaseInfo{
+		{LeaseID: "l1", WispContractID: "c1", Image: "ubuntu:24.04", Isolation: "vm"},
+		{LeaseID: "l2", WispContractID: "c2"},
+	}}
+	srv, hs, _, _ := testServerWithLeases(t, config.FileConfig{}, &stubSupervisor{}, ls)
+
+	resp, data := doJSON(t, http.MethodGet, hs.URL+srv.PathPrefix()+"/api/leases", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", resp.StatusCode, data)
+	}
+	var out []agent.LeaseInfo
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, data)
+	}
+	if len(out) != 2 || out[0].LeaseID != "l1" || out[0].Image != "ubuntu:24.04" || out[1].LeaseID != "l2" {
+		t.Fatalf("leases = %+v", out)
+	}
+}
+
+func TestListLeasesEmptyWhenDisconnected(t *testing.T) {
+	// No lease source wired (nil) models a disconnected agent: an empty JSON array,
+	// never null.
+	srv, hs, _, _ := testServer(t, config.FileConfig{}, &stubSupervisor{})
+	resp, data := doJSON(t, http.MethodGet, hs.URL+srv.PathPrefix()+"/api/leases", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if strings.TrimSpace(string(data)) != "[]" {
+		t.Fatalf("body = %q, want []", data)
+	}
+}
+
+func TestStopLeaseInvokesReleasePath(t *testing.T) {
+	ls := &stubLeases{}
+	srv, hs, _, _ := testServerWithLeases(t, config.FileConfig{}, &stubSupervisor{}, ls)
+
+	resp, data := doJSON(t, http.MethodPost, hs.URL+srv.PathPrefix()+"/api/leases/l1/stop", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", resp.StatusCode, data)
+	}
+	ls.mu.Lock()
+	stopped := append([]string(nil), ls.stopped...)
+	ls.mu.Unlock()
+	if len(stopped) != 1 || stopped[0] != "l1" {
+		t.Fatalf("StopLease not invoked with l1: %+v", stopped)
+	}
+}
+
+func TestStopLeaseUnknownIs404(t *testing.T) {
+	ls := &stubLeases{notFound: true}
+	srv, hs, _, _ := testServerWithLeases(t, config.FileConfig{}, &stubSupervisor{}, ls)
+
+	resp, _ := doJSON(t, http.MethodPost, hs.URL+srv.PathPrefix()+"/api/leases/nope/stop", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 for unknown lease", resp.StatusCode)
+	}
+}
+
+func TestStopLeaseWithoutSourceIs404(t *testing.T) {
+	srv, hs, _, _ := testServer(t, config.FileConfig{}, &stubSupervisor{})
+	resp, _ := doJSON(t, http.MethodPost, hs.URL+srv.PathPrefix()+"/api/leases/l1/stop", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 when disconnected", resp.StatusCode)
+	}
+}
+
+func TestStopAllLeasesInvokesReleasePath(t *testing.T) {
+	ls := &stubLeases{active: []agent.LeaseInfo{{LeaseID: "l1"}, {LeaseID: "l2"}}}
+	srv, hs, _, _ := testServerWithLeases(t, config.FileConfig{}, &stubSupervisor{}, ls)
+
+	resp, data := doJSON(t, http.MethodPost, hs.URL+srv.PathPrefix()+"/api/leases/stop-all", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", resp.StatusCode, data)
+	}
+	var out stopAllResponse
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Stopped != 2 {
+		t.Fatalf("stopped = %d, want 2", out.Stopped)
+	}
+	ls.mu.Lock()
+	calls := ls.stopAll
+	ls.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("StopAllLeases calls = %d, want 1", calls)
+	}
+}
+
+func TestHostReflectsWispImages(t *testing.T) {
+	// Stub wisp /images advertises the container OS, isolation levels, and images.
+	wisp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/images" {
+			_, _ = w.Write([]byte(`{
+				"images": ["ubuntu:24.04", "alpine:3.20"],
+				"default": "ubuntu:24.04",
+				"os": "linux",
+				"isolation": {"supported": ["shared", "vm"], "default": "shared"}
+			}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer wisp.Close()
+
+	fc := config.FileConfig{WispURL: wisp.URL, HostName: "my-box"}
+	srv, hs, _, _ := testServer(t, fc, &stubSupervisor{})
+
+	resp, data := doJSON(t, http.MethodGet, hs.URL+srv.PathPrefix()+"/api/host", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", resp.StatusCode, data)
+	}
+	var out hostResponse
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, data)
+	}
+	if out.HostName != "my-box" || out.HostID == "" {
+		t.Fatalf("host identity = %+v", out)
+	}
+	if out.ContainerOS != "linux" {
+		t.Fatalf("containerOs = %q, want linux", out.ContainerOS)
+	}
+	if len(out.IsolationLevels) != 2 || out.IsolationLevels[0] != "shared" || out.IsolationLevels[1] != "vm" {
+		t.Fatalf("isolationLevels = %+v", out.IsolationLevels)
+	}
+	if out.DefaultIsolation != "shared" {
+		t.Fatalf("defaultIsolation = %q", out.DefaultIsolation)
+	}
+	if len(out.Images) != 2 || out.Images[0] != "ubuntu:24.04" {
+		t.Fatalf("images = %+v", out.Images)
+	}
+	if out.DefaultImage != "ubuntu:24.04" {
+		t.Fatalf("defaultImage = %q", out.DefaultImage)
+	}
+	if !out.Wisp.Reachable {
+		t.Fatalf("wisp should be reachable: %+v", out.Wisp)
+	}
+}
+
+func TestHostWispUnreachable(t *testing.T) {
+	fc := config.FileConfig{WispURL: "http://127.0.0.1:1/", HostName: "box"}
+	srv, hs, _, _ := testServer(t, fc, &stubSupervisor{})
+
+	resp, data := doJSON(t, http.MethodGet, hs.URL+srv.PathPrefix()+"/api/host", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var out hostResponse
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	// Identity is still reported; capabilities are empty (never null) with a reason.
+	if out.HostName != "box" {
+		t.Fatalf("hostName = %q", out.HostName)
+	}
+	if out.Wisp.Reachable || out.Wisp.Error == "" {
+		t.Fatalf("wisp should be unreachable with a reason: %+v", out.Wisp)
+	}
+	if out.IsolationLevels == nil || out.Images == nil {
+		t.Fatalf("capabilities should be empty arrays, not null: %+v", out)
 	}
 }
 

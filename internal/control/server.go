@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -39,6 +40,13 @@ const wispProbeTimeout = 3 * time.Second
 // managerCallTimeout bounds a self-registration call to the manager.
 const managerCallTimeout = 20 * time.Second
 
+// leaseStopTimeout bounds an operator-initiated lease stop (a wisp
+// DeleteContract per lease) driven through the control API.
+const leaseStopTimeout = 30 * time.Second
+
+// hostImagesTimeout bounds the wisp GET /images read backing GET /api/host.
+const hostImagesTimeout = 5 * time.Second
+
 // maxBodyBytes caps a control request body; the control API only ever receives
 // small JSON documents.
 const maxBodyBytes = 1 << 20
@@ -51,10 +59,30 @@ type Supervisor interface {
 	State() agent.State
 }
 
+// LeaseSource is the bridge surface the control API needs: the agent's currently
+// tracked active leases and the shared release path used to stop them. The live
+// wisp bridge (via the reloadable supervisor) satisfies it; tests inject a stub.
+// It may be nil (no bridge wired yet) — the server then reports no leases and
+// treats every stop as a lease-not-found. It is expected to report an empty slice
+// when the tunnel is disconnected.
+type LeaseSource interface {
+	// ActiveLeases returns the currently tracked leases (empty when none or the
+	// tunnel is disconnected).
+	ActiveLeases() []agent.LeaseInfo
+	// StopLease releases one lease through the normal release path (manager
+	// notified via lease.ended). It returns agent.ErrLeaseNotFound when the lease
+	// is not tracked.
+	StopLease(ctx context.Context, leaseID string) error
+	// StopAllLeases stops every tracked lease via the same path and returns the
+	// number stopped.
+	StopAllLeases(ctx context.Context) int
+}
+
 // Server is the loopback control HTTP server.
 type Server struct {
 	store   *Store
 	sup     Supervisor
+	leases  LeaseSource
 	manager *manager.Client
 	logger  *slog.Logger
 
@@ -68,9 +96,10 @@ type Server struct {
 	handler http.Handler
 }
 
-// New builds a control Server. mgr may be nil, in which case a default manager
-// client is used. logger may be nil.
-func New(store *Store, sup Supervisor, mgr *manager.Client, logger *slog.Logger) *Server {
+// New builds a control Server. leases is the live-lease source (may be nil when
+// no bridge is wired). mgr may be nil, in which case a default manager client is
+// used. logger may be nil.
+func New(store *Store, sup Supervisor, leases LeaseSource, mgr *manager.Client, logger *slog.Logger) *Server {
 	if mgr == nil {
 		mgr = manager.NewClient(nil)
 	}
@@ -84,6 +113,7 @@ func New(store *Store, sup Supervisor, mgr *manager.Client, logger *slog.Logger)
 	s := &Server{
 		store:      store,
 		sup:        sup,
+		leases:     leases,
 		manager:    mgr,
 		logger:     logger,
 		token:      randomToken(),
@@ -133,6 +163,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST "+p+"/api/connect", s.handleConnect)
 	mux.HandleFunc("POST "+p+"/api/disconnect", s.handleDisconnect)
 	mux.HandleFunc("POST "+p+"/api/deregister", s.handleDeregister)
+	mux.HandleFunc("GET "+p+"/api/leases", s.handleListLeases)
+	mux.HandleFunc("POST "+p+"/api/leases/stop-all", s.handleStopAllLeases)
+	mux.HandleFunc("POST "+p+"/api/leases/{leaseId}/stop", s.handleStopLease)
+	mux.HandleFunc("GET "+p+"/api/host", s.handleHost)
 	return mux
 }
 
@@ -185,6 +219,38 @@ type registerRequest struct {
 // tokenRequest is the POST /api/token body.
 type tokenRequest struct {
 	HostToken string `json:"hostToken"`
+}
+
+// stopAllResponse is the POST /api/leases/stop-all body: how many leases were
+// stopped.
+type stopAllResponse struct {
+	Stopped int `json:"stopped"`
+}
+
+// hostResponse is the GET /api/host body: the host's identity plus the container
+// OS mode, supported isolation levels, and images its local wisp advertises on
+// GET /images.
+type hostResponse struct {
+	HostName         string     `json:"hostName"`
+	HostID           string     `json:"hostId"`
+	ContainerOS      string     `json:"containerOs"`
+	IsolationLevels  []string   `json:"isolationLevels"`
+	DefaultIsolation string     `json:"defaultIsolation"`
+	Images           []string   `json:"images"`
+	DefaultImage     string     `json:"defaultImage,omitempty"`
+	Wisp             wispStatus `json:"wisp"`
+}
+
+// wispImagesDoc is the subset of wisp's GET /images discovery document the host
+// endpoint reports. Field names mirror the wisp API (see internal/wisp).
+type wispImagesDoc struct {
+	Images    []string `json:"images"`
+	Default   string   `json:"default"`
+	OS        string   `json:"os"`
+	Isolation struct {
+		Supported []string `json:"supported"`
+		Default   string   `json:"default"`
+	} `json:"isolation"`
 }
 
 // --- handlers ------------------------------------------------------------------
@@ -342,6 +408,97 @@ func (s *Server) handleDeregister(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.configView())
 }
 
+// handleListLeases returns the agent's currently tracked active leases. The list
+// is sourced from the bridge (wisp has no list endpoint); it is an empty array
+// when the tunnel is disconnected or holds no leases.
+func (s *Server) handleListLeases(w http.ResponseWriter, r *http.Request) {
+	var leases []agent.LeaseInfo
+	if s.leases != nil {
+		leases = s.leases.ActiveLeases()
+	}
+	if leases == nil {
+		leases = []agent.LeaseInfo{}
+	}
+	writeJSON(w, http.StatusOK, leases)
+}
+
+// handleStopLease stops one lease through the same release path the tunnel uses
+// (wisp DeleteContract + an upward lease.ended); it never raw-kills the
+// container. An unknown lease id (or a disconnected tunnel) is a 404.
+func (s *Server) handleStopLease(w http.ResponseWriter, r *http.Request) {
+	leaseID := r.PathValue("leaseId")
+	if strings.TrimSpace(leaseID) == "" {
+		writeError(w, http.StatusBadRequest, "leaseId is required")
+		return
+	}
+	if s.leases == nil {
+		writeError(w, http.StatusNotFound, "no such lease")
+		return
+	}
+	ctx, cancel := contextWithTimeout(r, leaseStopTimeout)
+	defer cancel()
+	if err := s.leases.StopLease(ctx, leaseID); err != nil {
+		if errors.Is(err, agent.ErrLeaseNotFound) {
+			writeError(w, http.StatusNotFound, "no such lease")
+			return
+		}
+		s.logger.Warn("stop lease failed", "leaseId", leaseID, "error", err)
+		writeError(w, http.StatusBadGateway, "failed to stop lease")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"leaseId": leaseID, "status": "stopped"})
+}
+
+// handleStopAllLeases stops every active lease through the same release path and
+// reports how many were stopped.
+func (s *Server) handleStopAllLeases(w http.ResponseWriter, r *http.Request) {
+	stopped := 0
+	if s.leases != nil {
+		ctx, cancel := contextWithTimeout(r, leaseStopTimeout)
+		defer cancel()
+		stopped = s.leases.StopAllLeases(ctx)
+	}
+	writeJSON(w, http.StatusOK, stopAllResponse{Stopped: stopped})
+}
+
+// handleHost reports the host's identity and container capabilities: its name/id
+// (from config/status) plus the container OS mode, supported isolation levels,
+// and images its local wisp advertises on GET /images. When wisp is unreachable
+// it still returns the identity with empty capabilities and a wisp error reason.
+func (s *Server) handleHost(w http.ResponseWriter, r *http.Request) {
+	fc := s.store.Snapshot()
+	name := fc.HostName
+	if name == "" {
+		name = s.hostID
+	}
+	resp := hostResponse{
+		HostName:        name,
+		HostID:          s.hostID,
+		IsolationLevels: []string{},
+		Images:          []string{},
+		Wisp:            wispStatus{URL: fc.WispURL},
+	}
+
+	doc, err := s.fetchImages(r, fc.WispURL)
+	if err != nil {
+		resp.Wisp.Reachable = false
+		resp.Wisp.Error = err.Error()
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp.Wisp.Reachable = true
+	resp.ContainerOS = doc.OS
+	if doc.Images != nil {
+		resp.Images = doc.Images
+	}
+	resp.DefaultImage = doc.Default
+	if doc.Isolation.Supported != nil {
+		resp.IsolationLevels = doc.Isolation.Supported
+	}
+	resp.DefaultIsolation = doc.Isolation.Default
+	writeJSON(w, http.StatusOK, resp)
+}
+
 // --- helpers -------------------------------------------------------------------
 
 // configView projects the current persisted config into its secret-free form.
@@ -381,6 +538,36 @@ func (s *Server) probeWisp(r *http.Request, wispURL string) (bool, string) {
 		return false, fmt.Sprintf("wisp /images returned %d", resp.StatusCode)
 	}
 	return true, ""
+}
+
+// fetchImages reads and decodes the local wisp broker's GET /images discovery
+// document (unauthenticated, so no token is used). It returns a descriptive error
+// — never a secret — when wisp is unconfigured, unreachable, or answers non-200.
+func (s *Server) fetchImages(r *http.Request, wispURL string) (wispImagesDoc, error) {
+	if strings.TrimSpace(wispURL) == "" {
+		return wispImagesDoc{}, errors.New("no wisp URL configured")
+	}
+	ctx, cancel := contextWithTimeout(r, hostImagesTimeout)
+	defer cancel()
+
+	target := strings.TrimRight(wispURL, "/") + "/images"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return wispImagesDoc{}, errors.New("invalid wisp URL")
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return wispImagesDoc{}, errors.New("wisp unreachable")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return wispImagesDoc{}, fmt.Errorf("wisp /images returned %d", resp.StatusCode)
+	}
+	var doc wispImagesDoc
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		return wispImagesDoc{}, errors.New("wisp /images decode failed")
+	}
+	return doc, nil
 }
 
 // validateManagerURL reports an error unless u is an absolute URL with a host and

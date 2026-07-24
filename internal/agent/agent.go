@@ -115,6 +115,11 @@ func New(cfg config.Config, logger *slog.Logger, opts ...Option) *Agent {
 	return a
 }
 
+// Handler returns the agent's installed inbound FrameHandler (the wisp Bridge by
+// default). It lets the control server reach the live lease state without the
+// agent knowing about the control API.
+func (a *Agent) Handler() FrameHandler { return a.handler }
+
 // Run connects to the manager and maintains the tunnel until ctx is canceled,
 // returning ctx.Err() on a clean shutdown. On any disconnect it reconnects with
 // exponential backoff + jitter, redoing the dial and handshake each time.

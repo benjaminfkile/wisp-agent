@@ -412,6 +412,129 @@ func TestBridgeLeaseRelease(t *testing.T) {
 	}
 }
 
+func TestBridgeActiveLeasesEnriched(t *testing.T) {
+	fw := &fakeWisp{}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope:   tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1},
+		LeaseID:    "l1",
+		Image:      "ubuntu:24.04",
+		Isolation:  "vm",
+		TTLSeconds: 3600,
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
+	leases := b.ActiveLeases()
+	if len(leases) != 1 {
+		t.Fatalf("ActiveLeases() = %+v, want 1 entry", leases)
+	}
+	li := leases[0]
+	if li.LeaseID != "l1" || li.WispContractID != "c1" {
+		t.Fatalf("lease identity = %+v", li)
+	}
+	if li.Image != "ubuntu:24.04" || li.Isolation != "vm" {
+		t.Fatalf("lease enrichment = %+v, want image/isolation carried through", li)
+	}
+	if li.StartedAt.IsZero() {
+		t.Fatalf("startedAt should be set: %+v", li)
+	}
+	if got := li.ExpiresAt.Sub(li.StartedAt); got != 3600*time.Second {
+		t.Fatalf("expiresAt-startedAt = %s, want 1h (TTL)", got)
+	}
+}
+
+func TestBridgeStopLease(t *testing.T) {
+	fw := &fakeWisp{}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
+	// The control path wires the active sender and stops the lease through the
+	// shared release path: wisp DeleteContract runs and the manager is notified via
+	// an unsolicited lease.ended (not a raw kill).
+	b.SetSender(sender)
+	if err := b.StopLease(context.Background(), "l1"); err != nil {
+		t.Fatalf("StopLease: %v", err)
+	}
+
+	frames := sender.waitFor(t, 3)
+	ended, ok := frames[2].(tunnel.LeaseEnded)
+	if !ok {
+		t.Fatalf("frame[2] = %T, want LeaseEnded", frames[2])
+	}
+	if ended.LeaseID != "l1" || ended.Reason != "stopped" {
+		t.Fatalf("lease.ended = %+v", ended)
+	}
+	fw.mu.Lock()
+	hits := fw.deleteHits
+	fw.mu.Unlock()
+	if hits != 1 {
+		t.Fatalf("DeleteContract hits = %d, want 1", hits)
+	}
+	if leases := b.ActiveLeases(); len(leases) != 0 {
+		t.Fatalf("stopped lease should be dropped: %+v", leases)
+	}
+}
+
+func TestBridgeStopLeaseUnknown(t *testing.T) {
+	fw := &fakeWisp{}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	if err := b.StopLease(context.Background(), "nope"); err != ErrLeaseNotFound {
+		t.Fatalf("StopLease(unknown) = %v, want ErrLeaseNotFound", err)
+	}
+}
+
+func TestBridgeStopAllLeases(t *testing.T) {
+	fw := &fakeWisp{}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	for _, id := range []string{"l1", "l2"} {
+		env, raw := mustRaw(t, tunnel.LeaseCreate{
+			Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1}, LeaseID: id,
+		})
+		b.HandleControl(sender, env, raw)
+	}
+	sender.waitFor(t, 4) // 2 leases × (accepted + ready)
+
+	b.SetSender(sender)
+	if n := b.StopAllLeases(context.Background()); n != 2 {
+		t.Fatalf("StopAllLeases = %d, want 2", n)
+	}
+	if leases := b.ActiveLeases(); len(leases) != 0 {
+		t.Fatalf("all leases should be dropped: %+v", leases)
+	}
+	fw.mu.Lock()
+	hits := fw.deleteHits
+	fw.mu.Unlock()
+	if hits != 2 {
+		t.Fatalf("DeleteContract hits = %d, want 2", hits)
+	}
+	// Two lease.ended frames were pushed upward, one per stopped lease.
+	ended := 0
+	for _, f := range sender.frames() {
+		if _, ok := f.(tunnel.LeaseEnded); ok {
+			ended++
+		}
+	}
+	if ended != 2 {
+		t.Fatalf("lease.ended frames = %d, want 2", ended)
+	}
+}
+
 func TestBridgeLeaseCreateFailure(t *testing.T) {
 	fw := &fakeWisp{createStatus: http.StatusInternalServerError}
 	b, srv := newTestBridge(t, fw)
