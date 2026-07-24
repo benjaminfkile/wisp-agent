@@ -6,7 +6,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -19,18 +18,33 @@ import (
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	cfg, err := config.Load(os.Args[1:])
+	// Persisted file values are the base; flags/env layer on top. A missing or
+	// unreadable file is non-fatal — the agent falls back to flags/env/defaults.
+	fc, err := config.LoadFile()
+	if err != nil {
+		logger.Warn("read config file failed; continuing with flags/env only", "error", err)
+	}
+
+	cfg, err := config.LoadRuntime(os.Args[1:], fc)
 	if err != nil {
 		logger.Error("load config", "error", err)
 		os.Exit(2)
 	}
 
-	// Cancel on SIGINT/SIGTERM so the agent tears the tunnel down cleanly.
+	// Cancel on SIGINT/SIGTERM so the process (and any live tunnel) shuts down
+	// cleanly. The supervisor keeps the process alive regardless of tunnel state.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := agent.New(cfg, logger).Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		logger.Error("agent exited", "error", err)
-		os.Exit(1)
+	sup := agent.NewSupervisor(agent.New(cfg, logger), logger)
+
+	if cfg.HostToken != "" {
+		sup.Start()
+	} else {
+		logger.Info("no host token configured; staying idle until one is supplied")
 	}
+
+	<-ctx.Done()
+	sup.Stop()
+	logger.Info("wisp-agent stopped")
 }

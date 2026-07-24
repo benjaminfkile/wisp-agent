@@ -57,9 +57,14 @@ type Agent struct {
 	// caps reads the host's isolation capabilities for the hello report.
 	caps capabilityFetcher
 
-	// onSession, if set, is invoked with each accepted hello.ack. Used by tests
-	// to observe successful handshakes without exporting connection state.
-	onSession func(tunnel.HelloAck)
+	// Connection-lifecycle hooks. Each is optional (nil-safe) and, when set, is
+	// invoked from the reconnect loop so a Supervisor can track connection state
+	// without the agent knowing about it. onConnecting fires before every dial,
+	// onSession on each accepted hello.ack, and onDisconnect when a session ends
+	// or a dial fails (never for a clean context cancellation).
+	onConnecting func()
+	onSession    func(tunnel.HelloAck)
+	onDisconnect func(error)
 }
 
 // backgroundPoller is the optional interface a FrameHandler implements to run
@@ -137,6 +142,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if err != nil && a.onDisconnect != nil {
+			a.onDisconnect(err)
+		}
 		if handshaked {
 			// A healthy session resets the backoff schedule.
 			backoff = initialBackoff
@@ -213,6 +221,10 @@ func isSupersedeClose(err error) bool {
 // session until it ends. handshaked reports whether the hello.ack was accepted
 // (so the caller can reset backoff on a session that actually came up).
 func (a *Agent) runOnce(ctx context.Context) (handshaked bool, err error) {
+	if a.onConnecting != nil {
+		a.onConnecting()
+	}
+
 	ws, err := dial(ctx, a.cfg.ManagerURL, a.cfg.HostToken)
 	if err != nil {
 		return false, err

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"testing"
 	"time"
 )
@@ -147,5 +148,150 @@ func TestValidateRejectsNonPositivePing(t *testing.T) {
 	c := Config{ManagerURL: "wss://m", HostToken: "t", WispURL: DefaultWispURL, PingInterval: 0}
 	if err := c.Validate(); err == nil {
 		t.Fatal("expected error for non-positive ping interval")
+	}
+}
+
+// isolateConfigHome points ConfigFilePath at a fresh temp dir so file tests never
+// touch the real user config directory. On Linux os.UserConfigDir honours
+// XDG_CONFIG_HOME.
+func isolateConfigHome(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
+}
+
+func TestSaveLoadFileRoundTrip(t *testing.T) {
+	isolateConfigHome(t)
+
+	want := FileConfig{
+		ManagerURL:  "wss://m/agent",
+		WispURL:     "http://127.0.0.1:9090",
+		WispToken:   "wt",
+		HostToken:   "ht",
+		HostName:    "host-1",
+		ControlPort: 4600,
+	}
+	if err := Save(want); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	got, err := LoadFile()
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	if got != want {
+		t.Fatalf("round-trip mismatch:\n got %+v\nwant %+v", got, want)
+	}
+
+	// The file must be written 0600.
+	path, err := ConfigFilePath()
+	if err != nil {
+		t.Fatalf("ConfigFilePath: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat config: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("config file perm = %v, want 0600", perm)
+	}
+}
+
+func TestLoadFileMissingIsZero(t *testing.T) {
+	isolateConfigHome(t)
+
+	got, err := LoadFile()
+	if err != nil {
+		t.Fatalf("LoadFile on missing file: %v", err)
+	}
+	if got != (FileConfig{}) {
+		t.Fatalf("missing file should yield zero FileConfig, got %+v", got)
+	}
+}
+
+func TestLoadRuntimeUsesFileValues(t *testing.T) {
+	fc := FileConfig{
+		ManagerURL:  "wss://file/agent",
+		WispURL:     "http://file:8081",
+		WispToken:   "file-wt",
+		HostToken:   "file-ht",
+		HostName:    "file-host",
+		ControlPort: 5555,
+	}
+	cfg, err := LoadRuntime(nil, fc)
+	if err != nil {
+		t.Fatalf("LoadRuntime: %v", err)
+	}
+	if cfg.ManagerURL != fc.ManagerURL || cfg.WispURL != fc.WispURL ||
+		cfg.WispToken != fc.WispToken || cfg.HostToken != fc.HostToken ||
+		cfg.HostName != fc.HostName || cfg.ControlPort != fc.ControlPort {
+		t.Fatalf("file values not applied: %+v", cfg)
+	}
+}
+
+func TestLoadRuntimeFlagAndEnvOverrideFile(t *testing.T) {
+	fc := FileConfig{
+		ManagerURL:  "wss://file/agent",
+		WispURL:     "http://file:8081",
+		HostToken:   "file-ht",
+		ControlPort: 5555,
+	}
+
+	// A flag beats the file value; unspecified fields still come from the file.
+	overridden, err := LoadRuntime([]string{"--manager", "wss://flag/agent", "--control-port", "6001"}, fc)
+	if err != nil {
+		t.Fatalf("LoadRuntime with flags: %v", err)
+	}
+	if overridden.ManagerURL != "wss://flag/agent" {
+		t.Fatalf("flag should override file manager, got %q", overridden.ManagerURL)
+	}
+	if overridden.ControlPort != 6001 {
+		t.Fatalf("flag should override file control port, got %d", overridden.ControlPort)
+	}
+	if overridden.WispURL != fc.WispURL || overridden.HostToken != fc.HostToken {
+		t.Fatalf("unspecified fields should stay from file: %+v", overridden)
+	}
+
+	// The environment beats the file, and a flag still beats the environment.
+	t.Setenv("WISP_AGENT_MANAGER", "wss://env/agent")
+	t.Setenv("WISP_AGENT_HOST_TOKEN", "env-ht")
+	fromEnv, err := LoadRuntime(nil, fc)
+	if err != nil {
+		t.Fatalf("LoadRuntime with env: %v", err)
+	}
+	if fromEnv.ManagerURL != "wss://env/agent" || fromEnv.HostToken != "env-ht" {
+		t.Fatalf("env should override file: %+v", fromEnv)
+	}
+	flagOverEnv, err := LoadRuntime([]string{"--manager", "wss://flag/agent"}, fc)
+	if err != nil {
+		t.Fatalf("LoadRuntime flag over env: %v", err)
+	}
+	if flagOverEnv.ManagerURL != "wss://flag/agent" {
+		t.Fatalf("flag should override env, got %q", flagOverEnv.ManagerURL)
+	}
+}
+
+func TestLoadRuntimeAllowsMissingManagerAndToken(t *testing.T) {
+	// Idle mode: no manager URL or host token yet. LoadRuntime must not fail.
+	cfg, err := LoadRuntime(nil, FileConfig{})
+	if err != nil {
+		t.Fatalf("LoadRuntime idle: %v", err)
+	}
+	if cfg.ManagerURL != "" || cfg.HostToken != "" {
+		t.Fatalf("expected empty manager/host token, got %+v", cfg)
+	}
+	if cfg.WispURL != DefaultWispURL {
+		t.Fatalf("WispURL = %q, want default", cfg.WispURL)
+	}
+	if cfg.ControlPort != DefaultControlPort {
+		t.Fatalf("ControlPort = %d, want default %d", cfg.ControlPort, DefaultControlPort)
+	}
+}
+
+func TestLoadStillRequiresManagerAndToken(t *testing.T) {
+	// Back-compat: the flag/env-only Load keeps its strict validation.
+	if _, err := Load(nil); err == nil {
+		t.Fatal("expected Load to require manager and host token")
 	}
 }
