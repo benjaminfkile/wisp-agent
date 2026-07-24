@@ -60,6 +60,30 @@ All routes live under the token prefix:
 
 Secrets (the host/agent token, the wisp token, the registration API key) are never echoed in a response body and never written to a log line. Config edits and registration persist through the same JSON config file used at startup, so a manager URL, token, or wisp setting changed via the control API takes effect on the next connect.
 
+## Control panel
+
+The control server also serves a **browser control panel** — a Vite + React + TypeScript SPA (MUI) under `web/`. The built bundle (`web/dist`) is embedded into the agent binary via `//go:embed` (see `web/embed.go`) and served from the control server under the **same token-prefixed path** as the `/api` routes: non-`/api` `GET`s return `index.html` (so client-side routing works), everything else serves the hashed static assets. Open the base URL logged at startup in a browser to load it.
+
+The panel derives its API base from the current page URL (`window.location`), so the random token prefix flows through automatically with no build-time configuration. This first version is a minimal panel that fetches `GET /api/status` and shows the connection state and manager URL — the onboarding wizard and full dashboard are added in later tasks. Vite is configured with `base: "./"` so the bundle resolves under any path prefix.
+
+A placeholder `web/dist/index.html` is committed so `go build ./...` succeeds even before a frontend build has run; running the panel build overwrites `web/dist` with the real bundle, which is then embedded on the next `go build`.
+
+### Build
+
+Build the panel then the binary in one step:
+
+```sh
+make build          # or: sh scripts/build.sh
+```
+
+which runs:
+
+```sh
+npm --prefix web ci && npm --prefix web run build && go build ./...
+```
+
+Node 20 is required for the panel build (no `node-gyp` / native toolchain needed). `make panel` builds only the frontend; `make binary` builds only the Go binary (embedding whatever is currently in `web/dist`).
+
 ## Layout
 
 ```
@@ -67,8 +91,10 @@ cmd/wisp-agent/        entrypoint (flags → config → agent + control server)
 internal/config/       flag/env/file config + validation
 internal/tunnel/       tunnel wire types: control-frame constants + binary-frame codec (docs/TUNNEL.md)
 internal/agent/        the dial + bridge lifecycle + connection supervisor
-internal/control/      loopback control HTTP server (config/status/connect/register API)
+internal/control/      loopback control HTTP server (config/status/connect/register API) + embedded panel
 internal/manager/      tiny manager REST client (self-register via POST /v1/hosts)
+web/                   browser control panel (Vite + React + TS + MUI); builds to web/dist, //go:embed-ed
+scripts/build.sh       build the panel then the embedding binary
 ```
 
 ## Develop
