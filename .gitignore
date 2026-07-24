@@ -6,6 +6,10 @@
 *.out
 *.test
 
+# Frontend deps (the control panel; web/dist IS committed — placeholder + build output)
+web/node_modules/
+web/*.tsbuildinfo
+
 # Local env / secrets (never commit)
 .env
 .env.*

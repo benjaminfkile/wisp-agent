@@ -167,6 +167,11 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST "+p+"/api/leases/stop-all", s.handleStopAllLeases)
 	mux.HandleFunc("POST "+p+"/api/leases/{leaseId}/stop", s.handleStopLease)
 	mux.HandleFunc("GET "+p+"/api/host", s.handleHost)
+	// The embedded browser panel is served as an SPA under the same token prefix.
+	// The subtree pattern matches any GET under "/<token>/" that a more specific
+	// /api route above did not claim, so assets and client-side routes both reach
+	// handlePanel while the API keeps priority.
+	mux.HandleFunc("GET "+p+"/", s.handlePanel)
 	return mux
 }
 
