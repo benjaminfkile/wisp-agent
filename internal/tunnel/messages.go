@@ -16,6 +16,23 @@ type CapabilityLimits struct {
 	Networks      []string `json:"networks"`
 }
 
+// CapabilityGpuDevice describes one GPU the host's wisp can offer. Field names
+// mirror wisp's GET /images "gpu.devices" entries (snake_case on the wire).
+type CapabilityGpuDevice struct {
+	ID     string `json:"id"`
+	Class  string `json:"class"`
+	VramMB int    `json:"vram_mb"`
+}
+
+// CapabilityGpu mirrors the "gpu" object from wisp's GET /images response. The
+// agent forwards it verbatim and interprets none of it — wisp is the enforcer.
+type CapabilityGpu struct {
+	Supported  bool                  `json:"supported"`
+	Devices    []CapabilityGpuDevice `json:"devices"`
+	MaxGpus    int                   `json:"max_gpus"`
+	Isolations []string              `json:"isolations"`
+}
+
 // Capability advertises the images and per-lease limits this host's wisp can
 // serve. It mirrors the shape of wisp's GET /images response.
 type Capability struct {
@@ -32,6 +49,11 @@ type Capability struct {
 	// read fails the agent reports the conservative ["shared"]/"shared".
 	IsolationLevels  []string `json:"isolation_levels"`
 	DefaultIsolation string   `json:"default_isolation"`
+	// Gpu is the host's GPU capability block from wisp's GET /images, forwarded
+	// upward verbatim. Optional: when wisp is unreachable (the degraded
+	// fallback) it stays nil and is dropped from the wire, so the manager reads
+	// "no GPU info reported". The agent never interprets it.
+	Gpu *CapabilityGpu `json:"gpu,omitempty"`
 }
 
 // Capacity is the host's advertised lease/stream ceilings.

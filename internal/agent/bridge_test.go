@@ -273,6 +273,44 @@ func TestBridgeLeaseCreateForwardsIsolation(t *testing.T) {
 	}
 }
 
+func TestBridgeLeaseCreateForwardsGpus(t *testing.T) {
+	// resources.gpus on the lease.create frame reaches the CreateContract body
+	// verbatim; an omitted (zero) count still forwards as gpus:0 — the agent
+	// neither interprets nor defaults it.
+	cases := []struct {
+		name string
+		gpus int
+		want string
+	}{
+		{name: "requested", gpus: 2, want: `"gpus":2`},
+		{name: "omitted", gpus: 0, want: `"gpus":0`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := &fakeWisp{}
+			b, srv := newTestBridge(t, fw)
+			defer srv.Close()
+
+			sender := newCaptureSender()
+			env, raw := mustRaw(t, tunnel.LeaseCreate{
+				Envelope:  tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1},
+				LeaseID:   "l1",
+				Image:     "ubuntu:24.04",
+				Resources: tunnel.LeaseResources{Gpus: tc.gpus},
+			})
+			b.HandleControl(sender, env, raw)
+			sender.waitFor(t, 2)
+
+			fw.mu.Lock()
+			body := fw.createBody
+			fw.mu.Unlock()
+			if !strings.Contains(body, tc.want) {
+				t.Fatalf("CreateContract body missing %s\n got: %s", tc.want, body)
+			}
+		})
+	}
+}
+
 func TestBridgeExecRun(t *testing.T) {
 	fw := &fakeWisp{execStdout: "hi\n", execStderr: "warn\n", execExit: 7}
 	b, srv := newTestBridge(t, fw)

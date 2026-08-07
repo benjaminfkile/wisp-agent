@@ -124,6 +124,61 @@ func TestHelloCapabilityOSOmitempty(t *testing.T) {
 	}
 }
 
+// TestHelloCapabilityGpu verifies the gpu block is carried field-for-field when
+// present and dropped from the wire (the degraded fallback) when nil.
+func TestHelloCapabilityGpu(t *testing.T) {
+	// Present: the whole gpu object travels on the wire and round-trips.
+	withGpu := NewHello("v1", "w1",
+		Capability{
+			Images:  []string{"a"},
+			Default: "a",
+			Limits:  CapabilityLimits{Networks: []string{"none"}},
+			Gpu: &CapabilityGpu{
+				Supported:  true,
+				Devices:    []CapabilityGpuDevice{{ID: "GPU-0", Class: "nvidia", VramMB: 24576}},
+				MaxGpus:    2,
+				Isolations: []string{"vm"},
+			},
+		},
+		Capacity{MaxLeases: 1, MaxStreams: 1},
+	)
+	b, err := json.Marshal(withGpu)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	s := string(b)
+	for _, k := range []string{
+		`"gpu":`, `"supported":true`, `"devices":`, `"id":"GPU-0"`,
+		`"class":"nvidia"`, `"vram_mb":24576`, `"max_gpus":2`, `"isolations":["vm"]`,
+	} {
+		if !strings.Contains(s, k) {
+			t.Errorf("hello JSON missing gpu key %s\n got: %s", k, s)
+		}
+	}
+	var out Hello
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	g := out.Capability.Gpu
+	if g == nil || !g.Supported || g.MaxGpus != 2 || len(g.Devices) != 1 || g.Devices[0].VramMB != 24576 {
+		t.Fatalf("gpu not round-tripped: %+v", g)
+	}
+
+	// Absent: a nil gpu is omitted so the wire stays byte-compatible with a
+	// host that reports no GPU info (the wisp-unreachable fallback).
+	noGpu := NewHello("v1", "w1",
+		Capability{Images: []string{"a"}, Default: "a", Limits: CapabilityLimits{Networks: []string{"none"}}},
+		Capacity{MaxLeases: 1, MaxStreams: 1},
+	)
+	b, err = json.Marshal(noGpu)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(b), `"gpu"`) {
+		t.Errorf("nil gpu must be omitted from the wire\n got: %s", b)
+	}
+}
+
 func TestHelloAckJSONKeys(t *testing.T) {
 	ack := NewHelloAck("sess-1", 30000, 65536, 262144, 30)
 	b, err := json.Marshal(ack)
