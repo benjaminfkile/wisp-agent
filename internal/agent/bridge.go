@@ -187,6 +187,7 @@ func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {
 			CPUs:     msg.Resources.CPUs,
 			MemoryMB: msg.Resources.MemoryMB,
 			Pids:     msg.Resources.Pids,
+			Gpus:     msg.Resources.Gpus,
 		},
 		Userdata:  msg.Userdata,
 		Isolation: msg.Isolation,

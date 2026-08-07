@@ -223,6 +223,42 @@ func TestCreateContractIsolation(t *testing.T) {
 	}
 }
 
+func TestCreateContractForwardsGpus(t *testing.T) {
+	// gpus is forwarded verbatim into resources; the neighbors carry no
+	// omitempty, so a zero (omitted upstream) still reaches wisp as gpus:0.
+	cases := []struct {
+		name string
+		gpus int
+		want string
+	}{
+		{name: "requested", gpus: 2, want: `"gpus":2`},
+		{name: "zero", gpus: 0, want: `"gpus":0`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				gotBody = string(b)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"contract_id":"c1","token":"ct1","status":"ready"}`))
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, "app-token", srv.Client())
+			if _, err := c.CreateContract(context.Background(), CreateContractRequest{
+				Image:     "ubuntu:24.04",
+				Resources: Resources{Gpus: tc.gpus},
+			}); err != nil {
+				t.Fatalf("CreateContract: %v", err)
+			}
+			if !contains(gotBody, tc.want) {
+				t.Fatalf("request body missing %s\n got: %s", tc.want, gotBody)
+			}
+		})
+	}
+}
+
 func TestGetCapabilities(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

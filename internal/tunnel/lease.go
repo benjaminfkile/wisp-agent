@@ -12,6 +12,9 @@ type LeaseResources struct {
 	CPUs     float64 `json:"cpus"`
 	MemoryMB int     `json:"memory_mb"`
 	Pids     int     `json:"pids"`
+	// Gpus is the number of GPUs requested (default 0). Forwarded verbatim to
+	// wisp's POST /contracts; the agent never interprets or validates it.
+	Gpus int `json:"gpus"`
 }
 
 // LeaseCreate (Wisper → agent) asks the host to provision a lease, which the

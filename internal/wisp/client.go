@@ -43,6 +43,9 @@ type Resources struct {
 	CPUs     float64 `json:"cpus"`
 	MemoryMB int     `json:"memory_mb"`
 	Pids     int     `json:"pids"`
+	// Gpus is the number of GPUs requested (default 0), forwarded verbatim from
+	// the lease.create frame. wisp is the enforcer; the agent never interprets it.
+	Gpus int `json:"gpus"`
 }
 
 // CreateContractRequest is the POST /contracts body.
