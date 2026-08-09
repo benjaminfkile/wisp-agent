@@ -221,7 +221,8 @@ func (a *Agent) runOnce(ctx context.Context) (handshaked bool, err error) {
 
 	c := &conn{ws: ws, logger: a.logger, handler: a.handler}
 
-	hello := tunnel.NewHello(version.Version, "unknown", a.buildCapability(ctx), a.capacity())
+	cap := a.buildCapability(ctx)
+	hello := tunnel.NewHello(version.Version, "unknown", cap, a.capacity(cap))
 	if err := c.writeJSON(hello); err != nil {
 		return false, err
 	}
@@ -257,9 +258,16 @@ func (a *Agent) runOnce(ctx context.Context) (handshaked bool, err error) {
 	return true, c.serve(ctx, pingInterval)
 }
 
-// capacity reports the host's advertised lease/stream ceilings.
-func (a *Agent) capacity() tunnel.Capacity {
-	return tunnel.Capacity{MaxLeases: defaultMaxLeases, MaxStreams: defaultMaxStreams}
+// capacity reports the host's advertised lease/stream ceilings. When the host's
+// wisp advertises a positive max_contracts in its capacity block, that becomes
+// the maxLeases ceiling; otherwise the conservative hardcoded default stands.
+// maxStreams is always the hardcoded default (wisp does not advertise it).
+func (a *Agent) capacity(cap tunnel.Capability) tunnel.Capacity {
+	maxLeases := defaultMaxLeases
+	if cap.Capacity != nil && cap.Capacity.MaxContracts > 0 {
+		maxLeases = cap.Capacity.MaxContracts
+	}
+	return tunnel.Capacity{MaxLeases: maxLeases, MaxStreams: defaultMaxStreams}
 }
 
 // buildCapability derives the hello capability from the local wisp broker: the

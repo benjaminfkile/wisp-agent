@@ -9,6 +9,8 @@ The agent is deliberately **marketplace-blind**: it speaks only wisp's public AP
 
 **Isolation.** The agent is a pass-through for the lease isolation level: it forwards the `isolation` field on the `lease.create` tunnel frame into wisp's `POST /contracts` body (wisp re-validates it as the real security boundary). It also advertises the host's isolation capabilities upward — it reads the effective `isolation_levels` and `default_isolation` from the `isolation` block of wisp's `GET /images` discovery document and reports them in its `hello`/`heartbeat` capability so the marketplace catalog can show what each host can run.
 
+**Capacity.** The agent forwards wisp's `capacity` block upward without interpreting it (wisp is the enforcer). It reads the `capacity` object from wisp's `GET /images` — `{max_contracts, active_contracts, total_cpus, used_cpus, total_memory_mb, used_memory_mb}` (snake_case, verbatim) — and carries it inside the `hello` capability exactly like the `gpu` block; older wisp omits the block and the agent degrades gracefully (the field is dropped from the wire). The `hello` `capacity` envelope (`{maxLeases, maxStreams}`) derives `maxLeases` from `max_contracts` when it is positive, otherwise keeps the hardcoded fallback; `maxStreams` is always the hardcoded default. On the lease path, when wisp's `POST /contracts` rejects a `lease.create` with **HTTP 409** (host budgets exhausted), the agent emits its `lease.failed` frame with the machine-readable code `at_capacity` so the manager can map it to its own at-capacity error instead of a generic upstream failure; any other non-2xx keeps the codeless failure frame.
+
 ## Run
 
 ```sh

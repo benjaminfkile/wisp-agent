@@ -469,6 +469,44 @@ func TestBridgeLeaseCreateFailure(t *testing.T) {
 	if failed.Rid != 5 || failed.LeaseID != "l1" || failed.Error == "" {
 		t.Fatalf("lease.failed = %+v", failed)
 	}
+	// A non-409 failure carries no machine-readable code (current behavior).
+	if failed.Code != "" {
+		t.Fatalf("non-409 lease.failed should carry no code, got %q", failed.Code)
+	}
+	if leases := b.Leases(); len(leases) != 0 {
+		t.Fatalf("failed lease should not be tracked: %+v", leases)
+	}
+}
+
+// TestBridgeLeaseCreateAtCapacity asserts that a wisp POST /contracts HTTP 409
+// (host at capacity) surfaces upward as a lease.failed carrying the
+// machine-readable "at_capacity" code, so the manager can map it to its own
+// typed error instead of a generic upstream failure.
+func TestBridgeLeaseCreateAtCapacity(t *testing.T) {
+	fw := &fakeWisp{createStatus: http.StatusConflict}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 5}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+
+	frames := sender.waitFor(t, 1)
+	failed, ok := frames[0].(tunnel.LeaseFailed)
+	if !ok {
+		t.Fatalf("frame[0] = %T, want LeaseFailed", frames[0])
+	}
+	if failed.Rid != 5 || failed.LeaseID != "l1" {
+		t.Fatalf("lease.failed = %+v", failed)
+	}
+	if failed.Code != "at_capacity" {
+		t.Fatalf("409 lease.failed code = %q, want %q", failed.Code, "at_capacity")
+	}
+	if failed.Error == "" {
+		t.Fatalf("409 lease.failed should still carry a human-readable error")
+	}
 	if leases := b.Leases(); len(leases) != 0 {
 		t.Fatalf("failed lease should not be tracked: %+v", leases)
 	}
