@@ -195,7 +195,16 @@ func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {
 	})
 	if err != nil {
 		b.logger.Warn("lease.create failed", "leaseId", msg.LeaseID, "error", err)
-		b.send(sender, tunnel.NewLeaseFailed(msg.Rid, msg.LeaseID, err.Error()))
+		// A host-at-capacity rejection (wisp POST /contracts → HTTP 409) carries a
+		// machine-readable code so the manager maps it to its own at_capacity
+		// error instead of a generic upstream failure. Any other non-2xx keeps the
+		// codeless failure frame. The agent stays marketplace-blind; wisp enforces.
+		code := ""
+		var apiErr *wisp.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict {
+			code = "at_capacity"
+		}
+		b.send(sender, tunnel.NewLeaseFailed(msg.Rid, msg.LeaseID, code, err.Error()))
 		return
 	}
 

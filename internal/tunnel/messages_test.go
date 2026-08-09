@@ -179,6 +179,66 @@ func TestHelloCapabilityGpu(t *testing.T) {
 	}
 }
 
+// TestHelloCapabilityCapacity verifies the capacity block is carried
+// field-for-field (snake_case keys pinned) when present and dropped from the
+// wire (older wisp / the degraded fallback) when nil.
+func TestHelloCapabilityCapacity(t *testing.T) {
+	// Present: the whole capacity object travels on the wire and round-trips.
+	withCap := NewHello("v1", "w1",
+		Capability{
+			Images:  []string{"a"},
+			Default: "a",
+			Limits:  CapabilityLimits{Networks: []string{"none"}},
+			Capacity: &CapabilityCapacity{
+				MaxContracts:    16,
+				ActiveContracts: 3,
+				TotalCPUs:       8,
+				UsedCPUs:        1.5,
+				TotalMemoryMB:   32768,
+				UsedMemoryMB:    4096,
+			},
+		},
+		Capacity{MaxLeases: 1, MaxStreams: 1},
+	)
+	b, err := json.Marshal(withCap)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	s := string(b)
+	for _, k := range []string{
+		`"capacity":`, `"max_contracts":16`, `"active_contracts":3`,
+		`"total_cpus":8`, `"used_cpus":1.5`, `"total_memory_mb":32768`, `"used_memory_mb":4096`,
+	} {
+		if !strings.Contains(s, k) {
+			t.Errorf("hello JSON missing capacity key %s\n got: %s", k, s)
+		}
+	}
+	var out Hello
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	c := out.Capability.Capacity
+	if c == nil || c.MaxContracts != 16 || c.ActiveContracts != 3 || c.TotalCPUs != 8 ||
+		c.UsedCPUs != 1.5 || c.TotalMemoryMB != 32768 || c.UsedMemoryMB != 4096 {
+		t.Fatalf("capacity not round-tripped: %+v", c)
+	}
+
+	// Absent: a nil capacity is omitted so the wire stays byte-compatible with a
+	// host that reports no capacity info (older wisp / the wisp-unreachable
+	// fallback). Note the top-level hello "capacity" envelope still appears.
+	noCap := NewHello("v1", "w1",
+		Capability{Images: []string{"a"}, Default: "a", Limits: CapabilityLimits{Networks: []string{"none"}}},
+		Capacity{MaxLeases: 1, MaxStreams: 1},
+	)
+	b, err = json.Marshal(noCap)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(b), `"max_contracts"`) {
+		t.Errorf("nil capacity block must be omitted from the wire\n got: %s", b)
+	}
+}
+
 func TestHelloAckJSONKeys(t *testing.T) {
 	ack := NewHelloAck("sess-1", 30000, 65536, 262144, 30)
 	b, err := json.Marshal(ack)

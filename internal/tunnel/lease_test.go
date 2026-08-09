@@ -61,8 +61,14 @@ func TestLeaseExecJSONKeys(t *testing.T) {
 		},
 		{
 			name: "lease.failed",
-			v:    NewLeaseFailed(5, "l1", "boom"),
+			v:    NewLeaseFailed(5, "l1", "", "boom"),
 			want: []string{`"t":"lease.failed"`, `"rid":5`, `"leaseId":"l1"`, `"error":"boom"`},
+			bad:  []string{`"code"`},
+		},
+		{
+			name: "lease.failed at_capacity",
+			v:    NewLeaseFailed(5, "l1", "at_capacity", "at capacity"),
+			want: []string{`"t":"lease.failed"`, `"rid":5`, `"leaseId":"l1"`, `"code":"at_capacity"`, `"error":"at capacity"`},
 		},
 		{
 			name: "lease.released",

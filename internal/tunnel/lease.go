@@ -92,14 +92,21 @@ func NewLeaseReady(leaseID string) LeaseReady {
 type LeaseFailed struct {
 	Envelope
 	LeaseID string `json:"leaseId"`
-	Error   string `json:"error"`
+	// Code is an OPTIONAL machine-readable failure code the manager can map to a
+	// typed error instead of a generic upstream failure (e.g. "at_capacity" when
+	// wisp rejects the contract with HTTP 409). Omitted from the wire when empty,
+	// in which case only the human-readable Error is carried (current behavior).
+	Code  string `json:"code,omitempty"`
+	Error string `json:"error"`
 }
 
-// NewLeaseFailed builds a lease.failed carrying the request rid.
-func NewLeaseFailed(rid uint32, leaseID, errMsg string) LeaseFailed {
+// NewLeaseFailed builds a lease.failed carrying the request rid. code is an
+// OPTIONAL machine-readable failure code ("" omits it from the wire).
+func NewLeaseFailed(rid uint32, leaseID, code, errMsg string) LeaseFailed {
 	return LeaseFailed{
 		Envelope: Envelope{Type: TypeLeaseFailed, Rid: rid},
 		LeaseID:  leaseID,
+		Code:     code,
 		Error:    errMsg,
 	}
 }

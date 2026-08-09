@@ -33,6 +33,19 @@ type CapabilityGpu struct {
 	Isolations []string              `json:"isolations"`
 }
 
+// CapabilityCapacity mirrors the "capacity" object from wisp's GET /images
+// response (snake_case on the wire). It reports the host's contract/resource
+// budgets and current usage. The agent forwards it verbatim and interprets none
+// of it — wisp is the enforcer.
+type CapabilityCapacity struct {
+	MaxContracts    int     `json:"max_contracts"`
+	ActiveContracts int     `json:"active_contracts"`
+	TotalCPUs       float64 `json:"total_cpus"`
+	UsedCPUs        float64 `json:"used_cpus"`
+	TotalMemoryMB   int     `json:"total_memory_mb"`
+	UsedMemoryMB    int     `json:"used_memory_mb"`
+}
+
 // Capability advertises the images and per-lease limits this host's wisp can
 // serve. It mirrors the shape of wisp's GET /images response.
 type Capability struct {
@@ -54,6 +67,12 @@ type Capability struct {
 	// fallback) it stays nil and is dropped from the wire, so the manager reads
 	// "no GPU info reported". The agent never interprets it.
 	Gpu *CapabilityGpu `json:"gpu,omitempty"`
+	// Capacity is the host's contract/resource budget block from wisp's GET
+	// /images, forwarded upward verbatim. Optional: older wisp (and the degraded
+	// fallback) omit it, in which case it stays nil and is dropped from the wire,
+	// so the manager reads "no capacity info reported". The agent never
+	// interprets it — wisp is the enforcer.
+	Capacity *CapabilityCapacity `json:"capacity,omitempty"`
 }
 
 // Capacity is the host's advertised lease/stream ceilings.
