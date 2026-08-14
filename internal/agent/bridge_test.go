@@ -97,6 +97,11 @@ type fakeWisp struct {
 	listErrStatus  int
 	listBeforeHits int // number of GET /contracts calls to fail before succeeding
 
+	// deleteStatus, when non-zero, is the HTTP status DELETE /contracts returns
+	// (default 204). Use 404 to exercise the "wisp already gone" success path,
+	// or 5xx to exercise the honest-release-on-failure path.
+	deleteStatus int
+
 	createBody string
 	execAuth   string
 	execBody   string
@@ -133,7 +138,15 @@ func (f *fakeWisp) handler() http.HandlerFunc {
 			})
 		case r.Method == http.MethodDelete:
 			f.deleteHits++
-			w.WriteHeader(http.StatusNoContent)
+			status := f.deleteStatus
+			if status == 0 {
+				status = http.StatusNoContent
+			}
+			if status >= 400 {
+				http.Error(w, `{"error":"boom"}`, status)
+				return
+			}
+			w.WriteHeader(status)
 		case r.Method == http.MethodGet && r.URL.Path == "/contracts":
 			f.listHits++
 			if f.listErrStatus != 0 || f.listHits <= f.listBeforeHits {
@@ -682,5 +695,171 @@ func TestBridgeTTLExpiry(t *testing.T) {
 	}
 	if leases := b.Leases(); len(leases) != 0 {
 		t.Fatalf("expired lease should be dropped: %+v", leases)
+	}
+}
+
+// TestBridgeLeaseEndedDeferredWhenTunnelDown is the AC-172 anchor: when the
+// TTL poller detects an expired lease and no sender is available (tunnel is
+// down), the lease.ended MUST NOT be lost. The entry stays pending — invisible
+// to the heartbeat's live-lease list — until the next SetSender flushes it.
+// The lease is only dropped from the map after the send succeeds.
+func TestBridgeLeaseEndedDeferredWhenTunnelDown(t *testing.T) {
+	fw := &fakeWisp{getNotFound: true}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	// Provision a lease; the create-time frames go through the passed sender
+	// but no active sender is wired yet (simulating a session that dropped
+	// between lease creation and the next poll tick).
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+	frameCountAfterCreate := len(sender.frames())
+
+	// Poll with the tunnel still down (activeSender is nil). The lease is
+	// discovered expired but the lease.ended cannot be sent yet.
+	b.checkExpiredLeases(context.Background())
+
+	// Ended-pending leases must be excluded from the heartbeat live-lease list
+	// so the manager does not keep counting them as running.
+	if leases := b.Leases(); len(leases) != 0 {
+		t.Fatalf("ended-pending lease must not appear in Leases(): %+v", leases)
+	}
+	// No unsolicited frame should have gone out — the tunnel is down.
+	if got := len(sender.frames()); got != frameCountAfterCreate {
+		t.Fatalf("frames sent while tunnel down = %d, want %d (no lease.ended yet)",
+			got, frameCountAfterCreate)
+	}
+
+	// Reconnect: SetSender kicks off a background flush of pending-ended leases.
+	b.SetSender(sender)
+
+	frames := sender.waitFor(t, frameCountAfterCreate+1)
+	ended, ok := frames[len(frames)-1].(tunnel.LeaseEnded)
+	if !ok {
+		t.Fatalf("last frame = %T, want LeaseEnded", frames[len(frames)-1])
+	}
+	if ended.LeaseID != "l1" || ended.Reason != "expired" {
+		t.Fatalf("lease.ended = %+v", ended)
+	}
+
+	// After successful delivery the entry is removed entirely — it must never
+	// reappear in a subsequent heartbeat's live-lease list.
+	if leases := b.Leases(); len(leases) != 0 {
+		t.Fatalf("delivered ended lease must be dropped from map: %+v", leases)
+	}
+}
+
+// TestBridgeLeaseReleaseWispFailure is the AC-173 anchor for the honest-release
+// path: when DeleteContract fails the agent MUST NOT send lease.released (that
+// would tell the manager the container is torn down when it may still be
+// running). Instead an error frame goes out and the lease stays tracked so the
+// manager can retry.
+func TestBridgeLeaseReleaseWispFailure(t *testing.T) {
+	fw := &fakeWisp{deleteStatus: http.StatusInternalServerError}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
+	env, raw = mustRaw(t, tunnel.LeaseRelease{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseRelease, Rid: 3}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+
+	frames := sender.waitFor(t, 3)
+	e, ok := frames[2].(tunnel.Error)
+	if !ok {
+		t.Fatalf("frame[2] = %T, want Error (not LeaseReleased)", frames[2])
+	}
+	if e.Code != "wisp_error" || e.Rid != 3 {
+		t.Fatalf("error frame = %+v", e)
+	}
+	// Explicit anti-check: no lease.released was smuggled through.
+	for i, f := range frames {
+		if _, ok := f.(tunnel.LeaseReleased); ok {
+			t.Fatalf("frame[%d] = LeaseReleased on failed release; manager would falsely mark lease released", i)
+		}
+	}
+	// Lease stays tracked so the manager can retry.
+	if leases := b.Leases(); len(leases) != 1 || leases[0].LeaseID != "l1" {
+		t.Fatalf("failed release must keep lease tracked, got %+v", leases)
+	}
+}
+
+// TestBridgeLeaseReleaseWispNotFound is the AC-173 counter-anchor: a
+// DeleteContract 404 means wisp already tore the contract down, so from the
+// agent's perspective the release succeeded — lease.released goes out and the
+// entry is dropped.
+func TestBridgeLeaseReleaseWispNotFound(t *testing.T) {
+	fw := &fakeWisp{deleteStatus: http.StatusNotFound}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
+	env, raw = mustRaw(t, tunnel.LeaseRelease{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseRelease, Rid: 7}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+
+	frames := sender.waitFor(t, 3)
+	rel, ok := frames[2].(tunnel.LeaseReleased)
+	if !ok {
+		t.Fatalf("frame[2] = %T, want LeaseReleased (404 counts as success)", frames[2])
+	}
+	if rel.Rid != 7 || rel.LeaseID != "l1" {
+		t.Fatalf("lease.released = %+v", rel)
+	}
+	if leases := b.Leases(); len(leases) != 0 {
+		t.Fatalf("lease should be dropped on 404: %+v", leases)
+	}
+}
+
+// TestBridgeLeaseStatusRefreshedByPoller is the AC-175 anchor: the TTL poller
+// writes the freshly-fetched contract status back into the lease map, so
+// Leases() (and thus the next heartbeat) reflects wisp's current view rather
+// than the value captured at lease.create time.
+func TestBridgeLeaseStatusRefreshedByPoller(t *testing.T) {
+	// wisp reports the lease as still running at create (status "ready" in the
+	// stub), then transitions to a new non-terminal status "running" that the
+	// poller must propagate into the map.
+	fw := &fakeWisp{getStatus: "running", getTTL: 3600}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
+	// Baseline: create-time status is "ready" (from the fakeWisp create body).
+	leases := b.Leases()
+	if len(leases) != 1 || leases[0].Status != "ready" {
+		t.Fatalf("baseline leases = %+v, want single lease with status \"ready\"", leases)
+	}
+
+	// One poll tick: wisp's GET says "running" → the map must be updated.
+	b.SetSender(sender)
+	b.checkExpiredLeases(context.Background())
+
+	leases = b.Leases()
+	if len(leases) != 1 || leases[0].Status != "running" {
+		t.Fatalf("post-poll leases = %+v, want status refreshed to \"running\"", leases)
 	}
 }

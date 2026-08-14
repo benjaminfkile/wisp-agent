@@ -31,9 +31,11 @@ const (
 var heartbeatInterval = 15 * time.Second
 
 // capabilityProvider returns the current wisp-sourced capability block for
-// inclusion in a host.heartbeat, or nil to omit it (see
-// Agent.buildHeartbeatCapability). Called once per heartbeat tick.
-type capabilityProvider func(ctx context.Context) *tunnel.Capability
+// inclusion in a host.heartbeat (nil to omit it) and the host's status —
+// "degraded" when the local wisp broker is unreachable, "" when healthy — so
+// the manager can stop routing new leases to a wisp-down host instead of
+// watching every lease.create fail. Called once per heartbeat tick.
+type capabilityProvider func(ctx context.Context) (*tunnel.Capability, string)
 
 // conn owns a single connected tunnel session: one WebSocket plus its read pump,
 // ping ticker, and heartbeat ticker. All data/control writes are serialized
@@ -157,10 +159,13 @@ func (c *conn) serve(ctx context.Context, pingInterval time.Duration) error {
 			// (cheap host metrics can slot in later without changing the wire).
 			load := &tunnel.LoadStats{Running: len(leases)}
 			var cap *tunnel.Capability
+			var status string
 			if c.capability != nil {
-				cap = c.capability(ctx)
+				cap, status = c.capability(ctx)
 			}
-			if err := c.writeJSON(tunnel.NewHostHeartbeat(leases, load, cap)); err != nil {
+			hb := tunnel.NewHostHeartbeat(leases, load, cap)
+			hb.Status = status
+			if err := c.writeJSON(hb); err != nil {
 				return fmt.Errorf("heartbeat: %w", err)
 			}
 		}

@@ -346,17 +346,113 @@ func TestHeartbeatOmitsCapabilityWhenWispDown(t *testing.T) {
 	if !strings.Contains(string(raw), `"t":"host.heartbeat"`) {
 		t.Fatalf("heartbeat frame not sent\n raw: %s", raw)
 	}
+	// The wisp-down heartbeat must also carry the explicit "degraded" status
+	// so the manager stops routing new leases here (task #53 AC-174).
+	if hb.Status != "degraded" {
+		t.Fatalf("wisp-down heartbeat status = %q, want \"degraded\"", hb.Status)
+	}
+	if !strings.Contains(string(raw), `"status":"degraded"`) {
+		t.Fatalf("wisp-down heartbeat wire missing status=degraded\n raw: %s", raw)
+	}
+}
+
+// TestHeartbeatStatusDegradedRecoversWhenWispReturns is the AC-174 anchor: an
+// agent that comes up with the local wisp broker down must (a) flag the host
+// as degraded in the very next heartbeat so the manager stops routing new
+// leases here, and (b) clear the degraded flag automatically once wisp returns
+// — no agent restart required.
+func TestHeartbeatStatusDegradedRecoversWhenWispReturns(t *testing.T) {
+	origHB := heartbeatInterval
+	heartbeatInterval = 50 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = origHB })
+
+	// Split-mock: /contracts always works (so resync passes and hello can be
+	// sent), while /images fails until we flip it back on mid-run.
+	var mu sync.Mutex
+	imagesOK := false
+	imagesBody := `{
+		"images": ["ubuntu:24.04"],
+		"default": "ubuntu:24.04",
+		"limits": {"networks": ["none"]},
+		"capacity": {"max_contracts": 4, "active_contracts": 0, "total_cpus": 2, "used_cpus": 0, "total_memory_mb": 4096, "used_memory_mb": 0}
+	}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/contracts":
+			_, _ = io.WriteString(w, `{"contracts":[]}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/images":
+			mu.Lock()
+			ok := imagesOK
+			body := imagesBody
+			mu.Unlock()
+			if !ok {
+				http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body)
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mgr := newHeartbeatCaptureManager(t)
+	cfg := testConfig()
+	cfg.WispURL = srv.URL
+	cfg.ManagerURL = mgr.url
+	a := New(cfg, discardLogger())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = a.Run(ctx) }()
+
+	// Phase 1 — wisp still down: heartbeat must carry status="degraded" and
+	// omit capability.
+	raw, hb := mgr.waitHeartbeat(t)
+	if hb.Status != "degraded" {
+		t.Fatalf("wisp-down heartbeat status = %q, want \"degraded\"\n raw: %s", hb.Status, raw)
+	}
+	if hb.Capability != nil {
+		t.Fatalf("wisp-down heartbeat must omit capability, got %+v", hb.Capability)
+	}
+
+	// Phase 2 — bring wisp back and let subsequent heartbeats settle. The
+	// degraded flag must clear automatically without a reconnect.
+	mu.Lock()
+	imagesOK = true
+	mu.Unlock()
+	mgr.drainHeartbeats()
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case <-deadline:
+			t.Fatal("degraded status did not clear after wisp came back")
+		case hb := <-mgr.heartbeats:
+			if hb.Status == "" && hb.Capability != nil {
+				// Recovered: capability is present again, status field is absent.
+				return
+			}
+		}
+	}
 }
 
 // TestBuildHeartbeatCapabilityWispUnreachable is the direct unit test for the
-// wisp-unreachable branch: buildHeartbeatCapability MUST return nil rather than
-// a fabricated minimal block so the caller can omit the field.
+// wisp-unreachable branch: buildHeartbeatCapability MUST return (nil,
+// "degraded") — nil so the caller can omit the capability field, and
+// "degraded" so the heartbeat visibly tells the manager to stop routing new
+// leases here.
 func TestBuildHeartbeatCapabilityWispUnreachable(t *testing.T) {
 	cfg := testConfig()
 	cfg.WispURL = "http://127.0.0.1:1"
 	a := New(cfg, discardLogger())
-	if got := a.buildHeartbeatCapability(context.Background()); got != nil {
+	got, status := a.buildHeartbeatCapability(context.Background())
+	if got != nil {
 		t.Fatalf("wisp unreachable: buildHeartbeatCapability = %+v, want nil", got)
+	}
+	if status != "degraded" {
+		t.Fatalf("wisp unreachable: status = %q, want \"degraded\"", status)
 	}
 }
 
@@ -378,9 +474,12 @@ func TestBuildHeartbeatCapabilityFromWisp(t *testing.T) {
 	// stub isolation so we don't need a capabilities endpoint on the mock.
 	a.caps = stubCaps{}
 
-	cap := a.buildHeartbeatCapability(context.Background())
+	cap, status := a.buildHeartbeatCapability(context.Background())
 	if cap == nil {
 		t.Fatal("buildHeartbeatCapability = nil, want capability from wisp")
+	}
+	if status != "" {
+		t.Fatalf("healthy wisp: status = %q, want empty", status)
 	}
 	if cap.Capacity == nil || cap.Capacity.MaxContracts != 8 {
 		t.Fatalf("capacity = %+v, want MaxContracts=8", cap.Capacity)

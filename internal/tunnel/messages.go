@@ -155,6 +155,11 @@ type LoadStats struct {
 // rather than seeing a fabricated minimal one.
 type HostHeartbeat struct {
 	Envelope
+	// Status is an OPTIONAL host status. When the local wisp broker is
+	// unreachable at heartbeat time the agent sets it to "degraded" so the
+	// manager can stop routing new leases here instead of watching every
+	// lease.create fail one-by-one. Absent when the host is healthy.
+	Status     string        `json:"status,omitempty"`
 	Leases     []LeaseStatus `json:"leases"`
 	Load       *LoadStats    `json:"load,omitempty"`
 	Capability *Capability   `json:"capability,omitempty"`
