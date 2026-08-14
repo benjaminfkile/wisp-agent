@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand"
 	"net/http"
@@ -30,6 +31,18 @@ import (
 const (
 	initialBackoff = 250 * time.Millisecond
 	maxBackoff     = 15 * time.Second
+)
+
+// Resync retry policy: the local wisp broker is usually reachable within
+// milliseconds, so a brief exponential sequence covers transient blips before
+// bubbling the failure up to the reconnect loop, which will redial and try
+// again. Delaying hello (and thus the first heartbeat) is deliberate — see
+// Bridge.Resync for why an empty live-lease set must never be reported before
+// resync has succeeded.
+const (
+	resyncInitialBackoff = 100 * time.Millisecond
+	resyncMaxBackoff     = 2 * time.Second
+	resyncMaxAttempts    = 5
 )
 
 // Advertised capacity defaults, used until config/host introspection supplies
@@ -78,6 +91,14 @@ type senderSetter interface {
 // per-stream send window negotiated in the hello.ack (docs/TUNNEL.md §9).
 type windowSetter interface {
 	SetInitialWindow(bytes int)
+}
+
+// resyncer is the optional interface a FrameHandler implements to rebuild its
+// lease map from the local wisp broker before hello is sent. The agent invokes
+// it at every session start so the first host.heartbeat carries the true live
+// lease set rather than the empty in-memory map of a freshly-restarted process.
+type resyncer interface {
+	Resync(ctx context.Context) error
 }
 
 // Option customizes an Agent at construction.
@@ -221,6 +242,17 @@ func (a *Agent) runOnce(ctx context.Context) (handshaked bool, err error) {
 
 	c := &conn{ws: ws, logger: a.logger, handler: a.handler}
 
+	// Rebuild the handler's lease map from wisp BEFORE sending hello, so the
+	// first host.heartbeat carries the true live set. If resync ultimately fails
+	// we abandon this connection (no hello, no heartbeat) rather than come up
+	// advertising an empty lease list; the reconnect loop will retry the whole
+	// cycle with its own backoff.
+	if r, ok := a.handler.(resyncer); ok {
+		if err := a.resyncLeases(ctx, r); err != nil {
+			return false, err
+		}
+	}
+
 	cap := a.buildCapability(ctx)
 	hello := tunnel.NewHello(version.Version, "unknown", cap, a.capacity(cap))
 	if err := c.writeJSON(hello); err != nil {
@@ -256,6 +288,41 @@ func (a *Agent) runOnce(ctx context.Context) (handshaked bool, err error) {
 		pingInterval = time.Duration(ack.PingIntervalMs) * time.Millisecond
 	}
 	return true, c.serve(ctx, pingInterval)
+}
+
+// resyncLeases invokes the handler's resync with a bounded exponential backoff.
+// A wisp broker on the same host is almost always reachable in the first try;
+// this retry loop covers transient blips (e.g. broker mid-restart) without
+// leaving the manager waiting for the hello indefinitely. On exhaustion the
+// caller drops the WebSocket, letting the reconnect loop redial from scratch.
+func (a *Agent) resyncLeases(ctx context.Context, r resyncer) error {
+	backoff := resyncInitialBackoff
+	var lastErr error
+	for attempt := 1; attempt <= resyncMaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := r.Resync(ctx)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		a.logger.Warn("wisp lease resync failed; retrying",
+			"attempt", attempt, "max", resyncMaxAttempts, "error", err)
+		if attempt == resyncMaxAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > resyncMaxBackoff {
+			backoff = resyncMaxBackoff
+		}
+	}
+	return fmt.Errorf("wisp lease resync failed after %d attempts: %w", resyncMaxAttempts, lastErr)
 }
 
 // capacity reports the host's advertised lease/stream ceilings. When the host's

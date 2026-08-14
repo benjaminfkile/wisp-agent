@@ -74,7 +74,10 @@ func TestAgentHandshake(t *testing.T) {
 	cfg.HostToken = "secret-host-token"
 
 	sessions := make(chan tunnel.HelloAck, 1)
-	a := New(cfg, discardLogger())
+	// The tunnel-only tests use a no-op FrameHandler so the agent skips its
+	// wisp resync step (see Agent.runOnce); those tests neither run wisp nor
+	// exercise the bridge, and forcing a real broker in would only add noise.
+	a := New(cfg, discardLogger(), WithFrameHandler(logHandler{logger: discardLogger()}))
 	a.onSession = func(ack tunnel.HelloAck) { sessions <- ack }
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -150,7 +153,7 @@ func TestAgentReconnectsAfterDrop(t *testing.T) {
 	cfg := testConfig()
 	cfg.ManagerURL = wsURL(srv.URL)
 
-	a := New(cfg, discardLogger())
+	a := New(cfg, discardLogger(), WithFrameHandler(logHandler{logger: discardLogger()}))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -224,7 +227,7 @@ func TestAgentBacksOffOnSupersede(t *testing.T) {
 	// Back off well beyond the test's observation window on supersede.
 	cfg.SupersedeBackoff = 30 * time.Second
 
-	a := New(cfg, discardLogger())
+	a := New(cfg, discardLogger(), WithFrameHandler(logHandler{logger: discardLogger()}))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

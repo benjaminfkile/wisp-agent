@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -89,12 +90,19 @@ type fakeWisp struct {
 	getStatus    string // status body for GET /contracts/{id}
 	getTTL       int    // ttl_seconds_remaining for GET
 	getNotFound  bool   // GET returns 404 when true
+	// listContracts is the response body for GET /contracts (used by Resync).
+	// nil → empty {"contracts":[]}; a fixed slice replays it verbatim. Bump
+	// listErrStatus (>0) to force an HTTP error instead.
+	listContracts  []wisp.Contract
+	listErrStatus  int
+	listBeforeHits int // number of GET /contracts calls to fail before succeeding
 
 	createBody string
 	execAuth   string
 	execBody   string
 	deleteHits int
 	getHits    int
+	listHits   int
 }
 
 func (f *fakeWisp) handler() http.HandlerFunc {
@@ -126,6 +134,17 @@ func (f *fakeWisp) handler() http.HandlerFunc {
 		case r.Method == http.MethodDelete:
 			f.deleteHits++
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/contracts":
+			f.listHits++
+			if f.listErrStatus != 0 || f.listHits <= f.listBeforeHits {
+				status := f.listErrStatus
+				if status == 0 {
+					status = http.StatusInternalServerError
+				}
+				http.Error(w, `{"error":"resync boom"}`, status)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(wisp.ListContractsResponse{Contracts: f.listContracts})
 		case r.Method == http.MethodGet:
 			f.getHits++
 			if f.getNotFound {
@@ -509,6 +528,130 @@ func TestBridgeLeaseCreateAtCapacity(t *testing.T) {
 	}
 	if leases := b.Leases(); len(leases) != 0 {
 		t.Fatalf("failed lease should not be tracked: %+v", leases)
+	}
+}
+
+// TestBridgeLeaseCreateForwardsExternalID asserts that lease.create passes the
+// Wisper lease id down to wisp as external_id, so wisp can tag the container
+// and hand it back on GET /contracts for the agent to re-adopt after a restart.
+func TestBridgeLeaseCreateForwardsExternalID(t *testing.T) {
+	fw := &fakeWisp{}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1},
+		LeaseID:  "lease-xyz",
+		Image:    "ubuntu:24.04",
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
+	fw.mu.Lock()
+	body := fw.createBody
+	fw.mu.Unlock()
+	if !strings.Contains(body, `"external_id":"lease-xyz"`) {
+		t.Fatalf("CreateContract body missing external_id\n got: %s", body)
+	}
+}
+
+// TestBridgeResyncRebuildsLeaseMap asserts Resync replaces b.leases with the
+// live set wisp reports on GET /contracts, keyed by external_id.
+func TestBridgeResyncRebuildsLeaseMap(t *testing.T) {
+	fw := &fakeWisp{listContracts: []wisp.Contract{
+		{ID: "c-alpha", ExternalID: "lease-alpha", Token: "tok-alpha", Status: "ready"},
+		{ID: "c-beta", ExternalID: "lease-beta", Token: "tok-beta", Status: "provisioning"},
+	}}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	// Seed a stale entry so we can prove Resync replaces (not merges) the map.
+	b.mu.Lock()
+	b.leases["stale-lease"] = &leaseState{contractID: "stale", contractToken: "stale-tok", status: "ready"}
+	b.mu.Unlock()
+
+	if err := b.Resync(context.Background()); err != nil {
+		t.Fatalf("Resync: %v", err)
+	}
+
+	leases := b.Leases()
+	if len(leases) != 2 {
+		t.Fatalf("Leases() length = %d, want 2 (stale entry not replaced?)", len(leases))
+	}
+	byID := map[string]tunnel.LeaseStatus{}
+	for _, l := range leases {
+		byID[l.LeaseID] = l
+	}
+	if got, ok := byID["lease-alpha"]; !ok || got.WispContractID != "c-alpha" || got.Status != "ready" {
+		t.Fatalf("lease-alpha entry = %+v (present=%v)", got, ok)
+	}
+	if got, ok := byID["lease-beta"]; !ok || got.WispContractID != "c-beta" || got.Status != "provisioning" {
+		t.Fatalf("lease-beta entry = %+v (present=%v)", got, ok)
+	}
+	if _, ok := byID["stale-lease"]; ok {
+		t.Fatalf("stale lease should be evicted by resync, got %+v", byID)
+	}
+
+	// The tokens the resync loaded must reach subsequent lease.release calls so
+	// wisp accepts the per-contract auth.
+	env, raw := mustRaw(t, tunnel.LeaseRelease{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseRelease, Rid: 9},
+		LeaseID:  "lease-alpha",
+	})
+	sender := newCaptureSender()
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 1)
+	fw.mu.Lock()
+	hits := fw.deleteHits
+	fw.mu.Unlock()
+	if hits != 1 {
+		t.Fatalf("DeleteContract hits after resync = %d, want 1", hits)
+	}
+}
+
+// TestBridgeResyncSkipsContractsWithoutExternalID asserts contracts wisp holds
+// that carry no external_id (foreign or created by an older un-tagged agent)
+// are excluded from the lease map — they cannot be bound to a Wisper lease.
+func TestBridgeResyncSkipsContractsWithoutExternalID(t *testing.T) {
+	fw := &fakeWisp{listContracts: []wisp.Contract{
+		{ID: "c-tagged", ExternalID: "lease-1", Token: "tok-1", Status: "ready"},
+		{ID: "c-untagged", ExternalID: "", Token: "tok-2", Status: "ready"},
+	}}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	if err := b.Resync(context.Background()); err != nil {
+		t.Fatalf("Resync: %v", err)
+	}
+
+	leases := b.Leases()
+	if len(leases) != 1 {
+		t.Fatalf("Leases() = %+v, want only the tagged lease", leases)
+	}
+	if leases[0].LeaseID != "lease-1" || leases[0].WispContractID != "c-tagged" {
+		t.Fatalf("leases[0] = %+v", leases[0])
+	}
+}
+
+// TestBridgeResyncPropagatesError asserts wisp errors are surfaced so the
+// caller (agent.runOnce) can retry / bubble up rather than proceeding with an
+// incomplete lease map.
+func TestBridgeResyncPropagatesError(t *testing.T) {
+	fw := &fakeWisp{listErrStatus: http.StatusServiceUnavailable}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	err := b.Resync(context.Background())
+	if err == nil {
+		t.Fatal("Resync: want error, got nil")
+	}
+	var apiErr *wisp.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("Resync err = %v, want APIError 503", err)
+	}
+	if len(b.Leases()) != 0 {
+		t.Fatalf("lease map should be untouched on error, got %+v", b.Leases())
 	}
 }
 

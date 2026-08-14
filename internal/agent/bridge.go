@@ -192,6 +192,10 @@ func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {
 		Userdata:  msg.Userdata,
 		Isolation: msg.Isolation,
 		Env:       msg.Env,
+		// Persist the Wisper lease id on the wisp side so a fresh agent process
+		// can rebuild its lease map from GET /contracts after a restart, instead
+		// of falsely reporting an empty live-lease set on the first heartbeat.
+		ExternalID: msg.LeaseID,
 	})
 	if err != nil {
 		b.logger.Warn("lease.create failed", "leaseId", msg.LeaseID, "error", err)
@@ -273,6 +277,46 @@ func (b *Bridge) Leases() []tunnel.LeaseStatus {
 		})
 	}
 	return out
+}
+
+// Resync rebuilds the lease map from the local wisp broker's live contract set.
+// It is called at every session start, after the WebSocket connects but before
+// the hello is sent, so the first host.heartbeat reflects the true live-lease
+// set even after an agent restart (the alternative is upstream ending every
+// active lease as container_lost the moment we report an empty list). A
+// contract without an external_id cannot be mapped to a Wisper lease and is
+// logged and skipped; the caller is responsible for retrying on error.
+func (b *Bridge) Resync(ctx context.Context) error {
+	callCtx, cancel := context.WithTimeout(ctx, b.getTimeout)
+	defer cancel()
+
+	contracts, err := b.wisp.ListContracts(callCtx)
+	if err != nil {
+		return err
+	}
+
+	next := make(map[string]*leaseState, len(contracts))
+	for _, c := range contracts {
+		if c.ExternalID == "" {
+			// Not agent-created (or created by an older agent that did not tag);
+			// there is no Wisper lease id to bind it to. Log so operators can spot
+			// stale/foreign contracts, and drop it from the reported lease set.
+			b.logger.Warn("wisp contract has no external_id; excluding from lease map",
+				"contractId", c.ID, "status", c.Status)
+			continue
+		}
+		next[c.ExternalID] = &leaseState{
+			contractID:    c.ID,
+			contractToken: c.Token,
+			status:        c.Status,
+		}
+	}
+
+	b.mu.Lock()
+	b.leases = next
+	b.mu.Unlock()
+	b.logger.Info("wisp lease map resynced", "leases", len(next), "contracts", len(contracts))
+	return nil
 }
 
 // Poll runs the TTL-expiry poller until ctx is canceled.
