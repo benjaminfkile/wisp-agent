@@ -427,18 +427,25 @@ func (a *Agent) tryBuildImageCapability(ctx context.Context) (tunnel.Capability,
 }
 
 // buildHeartbeatCapability derives the capability block carried in each
-// host.heartbeat. Unlike hello's buildCapability, when the local wisp /images
-// probe fails this returns nil so the heartbeat can OMIT the capability field
-// entirely — the manager then keeps its last-known state instead of dropping
-// into an empty capability (task #52). Per-tick reads keep the manager's view
-// of images/isolation/gpu/capacity fresh within one heartbeat interval.
-func (a *Agent) buildHeartbeatCapability(ctx context.Context) *tunnel.Capability {
+// host.heartbeat and the host status. Unlike hello's buildCapability, when the
+// local wisp /images probe fails this returns (nil, "degraded"):
+//   - the nil capability makes the heartbeat OMIT the capability field entirely
+//     so the manager keeps its last-known state instead of dropping into an
+//     empty capability (task #52);
+//   - the "degraded" status is the explicit upstream signal that this host's
+//     wisp is unreachable right now, so the manager can stop routing new leases
+//     here instead of watching every lease.create fail one-by-one (task #53).
+//
+// Per-tick reads double as a wisp health check: when wisp returns, the next
+// tick reports healthy again — no reconnect required.
+func (a *Agent) buildHeartbeatCapability(ctx context.Context) (*tunnel.Capability, string) {
 	cap, ok := a.tryBuildImageCapability(ctx)
 	if !ok {
-		return nil
+		a.logger.Warn("local wisp unreachable at heartbeat; reporting host as degraded upstream")
+		return nil, "degraded"
 	}
 	cap.IsolationLevels, cap.DefaultIsolation = a.isolationCapability(ctx)
-	return &cap
+	return &cap, ""
 }
 
 // jitter returns d reduced to a random point in [d/2, d] to spread reconnects.

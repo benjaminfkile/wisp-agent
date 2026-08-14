@@ -21,10 +21,15 @@ const (
 )
 
 // leaseState is the bridge's record of one live lease → wisp contract mapping.
+// endedReason is non-empty when the lease has ended locally but the upstream
+// lease.ended frame has not yet been delivered (tunnel down at the poll tick):
+// the entry is retained so a later flush can deliver it, and is excluded from
+// the heartbeat's live-lease list.
 type leaseState struct {
 	contractID    string
 	contractToken string
 	status        string
+	endedReason   string
 }
 
 // leaseReporter is the optional interface a FrameHandler implements to supply the
@@ -53,6 +58,11 @@ type Bridge struct {
 
 	senderMu sync.Mutex
 	sender   FrameSender
+
+	// flushMu serializes deliveries of ended-pending leases so a session-start
+	// flush and a poll-tick flush cannot race and double-send the same
+	// lease.ended (or double-delete the same entry).
+	flushMu sync.Mutex
 
 	pollInterval time.Duration
 	// Per-call timeouts for the wisp broker calls, injected from config.
@@ -90,11 +100,17 @@ func durationOr(d, fallback time.Duration) time.Duration {
 
 // SetSender records the FrameSender for the active session so the bridge can push
 // unsolicited frames (e.g. lease.ended). The agent calls this on each handshake
-// and clears it (nil) when the session ends.
+// and clears it (nil) when the session ends. When a new session comes up, any
+// lease.ended frames the previous session could not deliver are flushed on a
+// background goroutine — so an expired lease detected while the tunnel was down
+// is honestly reported to the manager on the next reconnect.
 func (b *Bridge) SetSender(s FrameSender) {
 	b.senderMu.Lock()
 	b.sender = s
 	b.senderMu.Unlock()
+	if s != nil {
+		go b.flushPendingEnded(s)
+	}
 }
 
 func (b *Bridge) activeSender() FrameSender {
@@ -251,25 +267,47 @@ func (b *Bridge) handleExecRun(sender FrameSender, msg tunnel.ExecRun) {
 func (b *Bridge) handleLeaseRelease(sender FrameSender, msg tunnel.LeaseRelease) {
 	b.mu.Lock()
 	ls, ok := b.leases[msg.LeaseID]
-	delete(b.leases, msg.LeaseID)
 	b.mu.Unlock()
+	if !ok {
+		b.sendError(sender, msg.Rid, "unknown_lease", "no such lease: "+msg.LeaseID)
+		return
+	}
 
-	if ok {
-		ctx, cancel := context.WithTimeout(context.Background(), b.deleteTimeout)
-		defer cancel()
-		if err := b.wisp.DeleteContract(ctx, ls.contractID, ls.contractToken); err != nil {
-			b.logger.Warn("lease.release wisp delete failed", "leaseId", msg.LeaseID, "error", err)
+	ctx, cancel := context.WithTimeout(context.Background(), b.deleteTimeout)
+	defer cancel()
+	err := b.wisp.DeleteContract(ctx, ls.contractID, ls.contractToken)
+	if err != nil {
+		// wisp already gone (404) is release-success on the agent side — the
+		// container is not running any more. Any other failure keeps the lease
+		// in the map so the manager can retry, and surfaces an error frame
+		// instead of a fabricated lease.released that would leave the manager
+		// convinced the container is torn down.
+		var apiErr *wisp.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+			b.logger.Warn("lease.release wisp delete failed; keeping lease for retry",
+				"leaseId", msg.LeaseID, "error", err)
+			b.sendError(sender, msg.Rid, "wisp_error", err.Error())
+			return
 		}
 	}
+
+	b.mu.Lock()
+	delete(b.leases, msg.LeaseID)
+	b.mu.Unlock()
 	b.send(sender, tunnel.NewLeaseReleased(msg.Rid, msg.LeaseID))
 }
 
 // Leases returns the current lease list for host.heartbeat frames.
+// Ended-pending entries (retained only so a queued lease.ended can be delivered
+// on the next reconnect) are excluded — the manager must not see them as live.
 func (b *Bridge) Leases() []tunnel.LeaseStatus {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := make([]tunnel.LeaseStatus, 0, len(b.leases))
 	for id, ls := range b.leases {
+		if ls.endedReason != "" {
+			continue
+		}
 		out = append(out, tunnel.LeaseStatus{
 			LeaseID:        id,
 			WispContractID: ls.contractID,
@@ -313,6 +351,15 @@ func (b *Bridge) Resync(ctx context.Context) error {
 	}
 
 	b.mu.Lock()
+	// Preserve ended-pending entries across a resync: wisp's ListContracts
+	// only returns non-terminal contracts, so an ended-pending lease is not in
+	// `next`. Dropping it here would silently swallow the lease.ended the
+	// bridge still owes upstream once the tunnel comes back.
+	for id, ls := range b.leases {
+		if ls.endedReason != "" {
+			next[id] = ls
+		}
+	}
 	b.leases = next
 	b.mu.Unlock()
 	b.logger.Info("wisp lease map resynced", "leases", len(next), "contracts", len(contracts))
@@ -337,13 +384,28 @@ func (b *Bridge) Poll(ctx context.Context) {
 	}
 }
 
-// checkExpiredLeases asks wisp about each tracked lease; leases that are gone
-// (404) or expired (terminal status / no TTL remaining) are dropped and reported
-// via an unsolicited lease.ended on the active sender.
+// checkExpiredLeases asks wisp about each tracked lease and:
+//   - marks a lease as ended-pending when wisp reports it gone (404) or in a
+//     terminal status / no TTL remaining — the entry is retained so the
+//     lease.ended frame can be delivered later (on this tick if the tunnel is
+//     up, or on the next SetSender if not);
+//   - refreshes a live lease's cached status with what wisp reports, so
+//     Leases() (and thus host.heartbeat) does not lie with the create-time
+//     value forever;
+//   - leaves entries alone on transient failures for a future tick to retry.
+//
+// After the sweep the ended-pending set is flushed on the active sender, so a
+// lease that transitions to ended while the tunnel is up is reported in the
+// same tick it was detected.
 func (b *Bridge) checkExpiredLeases(ctx context.Context) {
 	b.mu.Lock()
 	contractByLease := make(map[string]string, len(b.leases))
 	for id, ls := range b.leases {
+		if ls.endedReason != "" {
+			// Already ended-pending: skip the GET (a 404 is expected and would
+			// only re-set the same reason); the flush at the end retries delivery.
+			continue
+		}
 		contractByLease[id] = ls.contractID
 	}
 	b.mu.Unlock()
@@ -353,27 +415,80 @@ func (b *Bridge) checkExpiredLeases(ctx context.Context) {
 		resp, err := b.wisp.GetContract(callCtx, contractID)
 		cancel()
 
-		expired := false
 		var apiErr *wisp.APIError
 		switch {
 		case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound:
-			expired = true
+			b.markEnded(leaseID, "expired")
 		case err != nil:
 			// Transient failure: leave the lease in place and retry next tick.
 			continue
 		default:
-			expired = contractEnded(resp)
+			if contractEnded(resp) {
+				b.markEnded(leaseID, "expired")
+			} else {
+				b.refreshStatus(leaseID, resp.Status)
+			}
 		}
-		if !expired {
+	}
+
+	b.flushPendingEnded(b.activeSender())
+}
+
+// markEnded flips a live lease to ended-pending with the given reason, leaving
+// the entry in place so a lease.ended frame can be delivered later.
+func (b *Bridge) markEnded(leaseID, reason string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ls, ok := b.leases[leaseID]; ok && ls.endedReason == "" {
+		ls.endedReason = reason
+	}
+}
+
+// refreshStatus writes wisp's freshly-fetched contract status back into the
+// lease map so Leases() (and the heartbeat) reports wisp's current view rather
+// than the value captured at lease.create time.
+func (b *Bridge) refreshStatus(leaseID, status string) {
+	if status == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ls, ok := b.leases[leaseID]; ok && ls.endedReason == "" {
+		ls.status = status
+	}
+}
+
+// flushPendingEnded delivers lease.ended for every ended-pending entry using
+// sender; only leases whose send succeeds are dropped from the map. A nil
+// sender is a no-op — the entries stay pending until the next flush attempt.
+// Serialized by flushMu so a session-start flush and a poll-tick flush cannot
+// race and double-send the same lease.ended.
+func (b *Bridge) flushPendingEnded(sender FrameSender) {
+	if sender == nil {
+		return
+	}
+	b.flushMu.Lock()
+	defer b.flushMu.Unlock()
+
+	b.mu.Lock()
+	pending := make(map[string]string, len(b.leases))
+	for id, ls := range b.leases {
+		if ls.endedReason != "" {
+			pending[id] = ls.endedReason
+		}
+	}
+	b.mu.Unlock()
+
+	for id, reason := range pending {
+		if err := sender.SendControl(tunnel.NewLeaseEnded(id, reason)); err != nil {
+			b.logger.Warn("deliver ended lease failed; will retry", "leaseId", id, "error", err)
 			continue
 		}
-
 		b.mu.Lock()
-		delete(b.leases, leaseID)
-		b.mu.Unlock()
-		if s := b.activeSender(); s != nil {
-			b.send(s, tunnel.NewLeaseEnded(leaseID, "expired"))
+		if ls, ok := b.leases[id]; ok && ls.endedReason == reason {
+			delete(b.leases, id)
 		}
+		b.mu.Unlock()
 	}
 }
 
