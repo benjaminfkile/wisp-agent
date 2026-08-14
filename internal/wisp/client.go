@@ -62,6 +62,12 @@ type CreateContractRequest struct {
 	// Env is an OPTIONAL, opaque environment map forwarded to wisp verbatim.
 	// It is omitted from the request body entirely when empty/nil.
 	Env map[string]string `json:"env,omitempty"`
+	// ExternalID is an OPTIONAL opaque caller-supplied id (the upstream lease id)
+	// that wisp persists on the container so it can be re-adopted during startup
+	// reconcile and returned in GET /contracts. The agent uses it as the key that
+	// binds a live wisp contract back to a Wisper lease across agent restarts.
+	// Omitted from the request body entirely when empty.
+	ExternalID string `json:"external_id,omitempty"`
 }
 
 // CreateContractResponse is the 201 body from POST /contracts. Token is the
@@ -84,6 +90,26 @@ type GetContractResponse struct {
 	ContractID          string `json:"contract_id"`
 	Status              string `json:"status"`
 	TTLSecondsRemaining int    `json:"ttl_seconds_remaining"`
+}
+
+// Contract is one entry in the GET /contracts response. Only non-terminal
+// contracts are returned; ExternalID is the caller-supplied id the agent used
+// on POST /contracts (empty string when the contract was created without one).
+type Contract struct {
+	ID                  string   `json:"id"`
+	ExternalID          string   `json:"external_id"`
+	Token               string   `json:"token"`
+	Status              string   `json:"status"`
+	ExpiresAt           int64    `json:"expires_at"`
+	TTLSecondsRemaining int      `json:"ttl_seconds_remaining"`
+	ReservedCPUs        float64  `json:"reserved_cpus"`
+	ReservedMemoryMB    int      `json:"reserved_memory_mb"`
+	Gpus                []string `json:"gpus"`
+}
+
+// ListContractsResponse is the 200 body from GET /contracts.
+type ListContractsResponse struct {
+	Contracts []Contract `json:"contracts"`
 }
 
 // CapabilitiesResponse holds the host wisp's supported isolation levels and
@@ -148,6 +174,17 @@ func (c *Client) GetContract(ctx context.Context, contractID string) (GetContrac
 		return GetContractResponse{}, err
 	}
 	return out, nil
+}
+
+// ListContracts reads every non-terminal contract wisp currently holds, using
+// the app token. The bridge uses it at session start to resync its lease map
+// so a fresh agent process does not falsely report an empty live-lease set.
+func (c *Client) ListContracts(ctx context.Context) ([]Contract, error) {
+	var out ListContractsResponse
+	if err := c.do(ctx, http.MethodGet, "/contracts", c.appToken, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Contracts, nil
 }
 
 // GetCapabilities reads the host wisp's isolation capabilities (supported levels

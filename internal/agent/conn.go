@@ -22,11 +22,13 @@ const (
 	writeWait = 10 * time.Second
 	// handshakeReadTimeout bounds waiting for the hello.ack after sending hello.
 	handshakeReadTimeout = 15 * time.Second
-	// heartbeatInterval is the host.heartbeat cadence (docs/TUNNEL.md §7).
-	heartbeatInterval = 15 * time.Second
 	// fallbackPingInterval is used when the hello.ack does not specify one.
 	fallbackPingInterval = 30 * time.Second
 )
+
+// heartbeatInterval is the host.heartbeat cadence (docs/TUNNEL.md §7). It is a
+// var (not const) so tests can lower it without waiting the production 15s.
+var heartbeatInterval = 15 * time.Second
 
 // conn owns a single connected tunnel session: one WebSocket plus its read pump,
 // ping ticker, and heartbeat ticker. All data/control writes are serialized

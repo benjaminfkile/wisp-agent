@@ -259,6 +259,106 @@ func TestCreateContractForwardsGpus(t *testing.T) {
 	}
 }
 
+func TestCreateContractExternalID(t *testing.T) {
+	// external_id present → included in the POST body; empty → omitted entirely
+	// so the wire stays byte-compatible with older wisp deployments.
+	cases := []struct {
+		name       string
+		externalID string
+		wantKey    string
+		absent     bool
+	}{
+		{name: "present", externalID: "lease-abc", wantKey: `"external_id":"lease-abc"`},
+		{name: "absent", externalID: "", absent: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				gotBody = string(b)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"contract_id":"c1","token":"ct1","status":"ready"}`))
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, "app-token", srv.Client())
+			if _, err := c.CreateContract(context.Background(), CreateContractRequest{
+				Image:      "ubuntu:24.04",
+				ExternalID: tc.externalID,
+			}); err != nil {
+				t.Fatalf("CreateContract: %v", err)
+			}
+			if tc.absent {
+				if contains(gotBody, `"external_id"`) {
+					t.Fatalf("external_id should be omitted when empty\n got: %s", gotBody)
+				}
+				return
+			}
+			if !contains(gotBody, tc.wantKey) {
+				t.Fatalf("request body missing %s\n got: %s", tc.wantKey, gotBody)
+			}
+		})
+	}
+}
+
+func TestListContractsUsesAppToken(t *testing.T) {
+	var gotMethod, gotPath, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"contracts":[
+			{"id":"c1","external_id":"lease-1","token":"ct1","status":"ready","expires_at":100,"ttl_seconds_remaining":42,"reserved_cpus":1.5,"reserved_memory_mb":2048,"gpus":["g0"]},
+			{"id":"c2","external_id":"","token":"ct2","status":"provisioning","expires_at":200,"ttl_seconds_remaining":300,"reserved_cpus":0,"reserved_memory_mb":0}
+		]}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "app-token", srv.Client())
+	contracts, err := c.ListContracts(context.Background())
+	if err != nil {
+		t.Fatalf("ListContracts: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotPath != "/contracts" || gotAuth != "Bearer app-token" {
+		t.Fatalf("method=%q path=%q auth=%q", gotMethod, gotPath, gotAuth)
+	}
+	if len(contracts) != 2 {
+		t.Fatalf("contracts length = %d, want 2", len(contracts))
+	}
+	c1 := contracts[0]
+	if c1.ID != "c1" || c1.ExternalID != "lease-1" || c1.Token != "ct1" || c1.Status != "ready" {
+		t.Fatalf("contracts[0] = %+v", c1)
+	}
+	if c1.TTLSecondsRemaining != 42 || c1.ExpiresAt != 100 || c1.ReservedCPUs != 1.5 || c1.ReservedMemoryMB != 2048 {
+		t.Fatalf("contracts[0] reserved fields = %+v", c1)
+	}
+	if len(c1.Gpus) != 1 || c1.Gpus[0] != "g0" {
+		t.Fatalf("contracts[0] gpus = %+v", c1.Gpus)
+	}
+	if contracts[1].ExternalID != "" {
+		t.Fatalf("contracts[1] external_id = %q, want empty", contracts[1].ExternalID)
+	}
+}
+
+func TestListContractsAPIError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"nope"}`, http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "app-token", srv.Client())
+	_, err := c.ListContracts(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("want *APIError, got %v", err)
+	}
+	if apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", apiErr.StatusCode)
+	}
+}
+
 func TestGetCapabilities(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
