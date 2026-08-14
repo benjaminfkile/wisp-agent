@@ -147,22 +147,31 @@ type LoadStats struct {
 }
 
 // HostHeartbeat (agent → Wisper) reports liveness and lease/load state.
+// Capability is optional: when present it refreshes the manager's view of the
+// host's images/isolation/gpu/capacity mid-session (docs/TUNNEL.md host.heartbeat).
+// The wire shape mirrors Hello.Capability exactly — wisper-api's HostHeartbeat
+// parser accepts the same nested block under the "capability" key. When wisp is
+// unreachable the field is dropped, so the manager keeps its last-known state
+// rather than seeing a fabricated minimal one.
 type HostHeartbeat struct {
 	Envelope
-	Leases []LeaseStatus `json:"leases"`
-	Load   *LoadStats    `json:"load,omitempty"`
+	Leases     []LeaseStatus `json:"leases"`
+	Load       *LoadStats    `json:"load,omitempty"`
+	Capability *Capability   `json:"capability,omitempty"`
 }
 
 // NewHostHeartbeat builds a HostHeartbeat with the host.heartbeat type set. A
-// nil leases slice is normalized to an empty (non-null) list. load may be nil.
-func NewHostHeartbeat(leases []LeaseStatus, load *LoadStats) HostHeartbeat {
+// nil leases slice is normalized to an empty (non-null) list. load and
+// capability may be nil (both are dropped from the wire when nil).
+func NewHostHeartbeat(leases []LeaseStatus, load *LoadStats, capability *Capability) HostHeartbeat {
 	if leases == nil {
 		leases = []LeaseStatus{}
 	}
 	return HostHeartbeat{
-		Envelope: Envelope{Type: TypeHostHeartbeat},
-		Leases:   leases,
-		Load:     load,
+		Envelope:   Envelope{Type: TypeHostHeartbeat},
+		Leases:     leases,
+		Load:       load,
+		Capability: capability,
 	}
 }
 

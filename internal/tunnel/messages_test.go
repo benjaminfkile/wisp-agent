@@ -257,8 +257,8 @@ func TestHelloAckJSONKeys(t *testing.T) {
 }
 
 func TestHostHeartbeatLoadOmitempty(t *testing.T) {
-	// Nil load is omitted; nil leases normalizes to [].
-	hb := NewHostHeartbeat(nil, nil)
+	// Nil load and nil capability are both omitted; nil leases normalizes to [].
+	hb := NewHostHeartbeat(nil, nil, nil)
 	b, err := json.Marshal(hb)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -273,11 +273,15 @@ func TestHostHeartbeatLoadOmitempty(t *testing.T) {
 	if strings.Contains(s, `"load"`) {
 		t.Errorf("nil load should be omitted: %s", s)
 	}
+	if strings.Contains(s, `"capability"`) {
+		t.Errorf("nil capability should be omitted: %s", s)
+	}
 
 	// Present load is emitted with its keys.
 	hb = NewHostHeartbeat(
 		[]LeaseStatus{{LeaseID: "l1", WispContractID: "c1", Status: "ready"}},
 		&LoadStats{CPU: 0.5, Mem: 0.25, Running: 2},
+		nil,
 	)
 	b, _ = json.Marshal(hb)
 	s = string(b)
@@ -285,6 +289,58 @@ func TestHostHeartbeatLoadOmitempty(t *testing.T) {
 		if !strings.Contains(s, k) {
 			t.Errorf("host.heartbeat missing key %s\n got: %s", k, s)
 		}
+	}
+}
+
+// TestHostHeartbeatCapabilityWireShape pins the wire shape wisper-api's
+// HostHeartbeat parser accepts: an optional top-level "capability" block whose
+// nested keys match hello.capability byte-for-byte, so a mid-session refresh
+// deserializes into the same server-side type as the handshake block.
+func TestHostHeartbeatCapabilityWireShape(t *testing.T) {
+	cap := &Capability{
+		Images:           []string{"ubuntu:24.04"},
+		Default:          "ubuntu:24.04",
+		OS:               "linux",
+		Limits:           CapabilityLimits{MaxTTLSeconds: 3600, MaxCPUs: 2, MaxMemoryMB: 2048, PidsLimit: 512, Networks: []string{"none"}},
+		IsolationLevels:  []string{"shared", "vm"},
+		DefaultIsolation: "shared",
+		Capacity: &CapabilityCapacity{
+			MaxContracts: 16, ActiveContracts: 3, TotalCPUs: 8, UsedCPUs: 1.5,
+			TotalMemoryMB: 32768, UsedMemoryMB: 4096,
+		},
+	}
+	hb := NewHostHeartbeat(nil, nil, cap)
+	b, err := json.Marshal(hb)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	s := string(b)
+	for _, k := range []string{
+		`"t":"host.heartbeat"`, `"capability":`, `"images":["ubuntu:24.04"]`,
+		`"default":"ubuntu:24.04"`, `"os":"linux"`, `"limits":`,
+		`"max_ttl_seconds":3600`, `"max_cpus":2`, `"max_memory_mb":2048`,
+		`"pids_limit":512`, `"networks":["none"]`,
+		`"isolation_levels":["shared","vm"]`, `"default_isolation":"shared"`,
+		`"capacity":`, `"max_contracts":16`, `"active_contracts":3`,
+		`"total_cpus":8`, `"used_cpus":1.5`, `"total_memory_mb":32768`, `"used_memory_mb":4096`,
+	} {
+		if !strings.Contains(s, k) {
+			t.Errorf("host.heartbeat capability missing %s\n got: %s", k, s)
+		}
+	}
+	// Round-trip: the block reappears intact on decode.
+	var out HostHeartbeat
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Capability == nil || out.Capability.Capacity == nil {
+		t.Fatalf("capability lost on round-trip: %+v", out.Capability)
+	}
+	if out.Capability.Capacity.MaxContracts != 16 || out.Capability.Capacity.UsedCPUs != 1.5 {
+		t.Fatalf("capacity fields lost: %+v", out.Capability.Capacity)
+	}
+	if out.Capability.DefaultIsolation != "shared" {
+		t.Fatalf("isolation fields lost: %+v", out.Capability)
 	}
 }
 

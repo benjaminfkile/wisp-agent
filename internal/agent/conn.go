@@ -30,6 +30,11 @@ const (
 // var (not const) so tests can lower it without waiting the production 15s.
 var heartbeatInterval = 15 * time.Second
 
+// capabilityProvider returns the current wisp-sourced capability block for
+// inclusion in a host.heartbeat, or nil to omit it (see
+// Agent.buildHeartbeatCapability). Called once per heartbeat tick.
+type capabilityProvider func(ctx context.Context) *tunnel.Capability
+
 // conn owns a single connected tunnel session: one WebSocket plus its read pump,
 // ping ticker, and heartbeat ticker. All data/control writes are serialized
 // through writeMu (gorilla forbids concurrent writers); WebSocket ping and close
@@ -38,6 +43,9 @@ type conn struct {
 	ws      *websocket.Conn
 	logger  *slog.Logger
 	handler FrameHandler
+	// capability, when set, is invoked on each heartbeat tick to refresh the
+	// manager's view of images/isolation/gpu/capacity mid-session.
+	capability capabilityProvider
 
 	writeMu sync.Mutex
 }
@@ -145,7 +153,14 @@ func (c *conn) serve(ctx context.Context, pingInterval time.Duration) error {
 			if r, ok := c.handler.(leaseReporter); ok {
 				leases = r.Leases()
 			}
-			if err := c.writeJSON(tunnel.NewHostHeartbeat(leases, nil)); err != nil {
+			// Load.Running is the tracked live-lease count; CPU/Mem stay zero
+			// (cheap host metrics can slot in later without changing the wire).
+			load := &tunnel.LoadStats{Running: len(leases)}
+			var cap *tunnel.Capability
+			if c.capability != nil {
+				cap = c.capability(ctx)
+			}
+			if err := c.writeJSON(tunnel.NewHostHeartbeat(leases, load, cap)); err != nil {
 				return fmt.Errorf("heartbeat: %w", err)
 			}
 		}

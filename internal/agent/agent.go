@@ -240,7 +240,12 @@ func (a *Agent) runOnce(ctx context.Context) (handshaked bool, err error) {
 	}
 	defer ws.Close()
 
-	c := &conn{ws: ws, logger: a.logger, handler: a.handler}
+	c := &conn{
+		ws:         ws,
+		logger:     a.logger,
+		handler:    a.handler,
+		capability: a.buildHeartbeatCapability,
+	}
 
 	// Rebuild the handler's lease map from wisp BEFORE sending hello, so the
 	// first host.heartbeat carries the true live set. If resync ultimately fails
@@ -376,33 +381,41 @@ func (a *Agent) isolationCapability(ctx context.Context) (levels []string, def s
 // unreachable it logs a warning and returns a minimal, non-null capability so
 // the handshake still proceeds.
 func (a *Agent) buildImageCapability(ctx context.Context) tunnel.Capability {
-	minimal := tunnel.Capability{
+	if cap, ok := a.tryBuildImageCapability(ctx); ok {
+		return cap
+	}
+	return tunnel.Capability{
 		Images: []string{},
 		Limits: tunnel.CapabilityLimits{Networks: []string{}},
 	}
+}
 
+// tryBuildImageCapability is buildImageCapability's honest variant: on any wisp
+// failure (build/transport/non-200/decode) it returns (_, false) instead of a
+// fabricated minimal block, so a caller that would rather omit the whole field
+// (e.g. host.heartbeat, per docs/TUNNEL.md and the resync task) can distinguish
+// "wisp said nothing" from "wisp said we have zero of everything".
+func (a *Agent) tryBuildImageCapability(ctx context.Context) (tunnel.Capability, bool) {
 	url := strings.TrimRight(a.cfg.WispURL, "/") + "/images"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		a.logger.Warn("wisp /images: build request failed; using minimal capability", "error", err)
-		return minimal
+		a.logger.Warn("wisp /images: build request failed", "error", err)
+		return tunnel.Capability{}, false
 	}
 	resp, err := a.http.Do(req)
 	if err != nil {
-		a.logger.Warn("wisp /images unreachable; using minimal capability", "error", err)
-		return minimal
+		a.logger.Warn("wisp /images unreachable", "error", err)
+		return tunnel.Capability{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		a.logger.Warn("wisp /images non-200; using minimal capability", "status", resp.StatusCode)
-		return minimal
+		a.logger.Warn("wisp /images non-200", "status", resp.StatusCode)
+		return tunnel.Capability{}, false
 	}
-
-	// The /images response mirrors the capability shape (images/default/limits).
 	var cap tunnel.Capability
 	if err := json.NewDecoder(resp.Body).Decode(&cap); err != nil {
-		a.logger.Warn("wisp /images decode failed; using minimal capability", "error", err)
-		return minimal
+		a.logger.Warn("wisp /images decode failed", "error", err)
+		return tunnel.Capability{}, false
 	}
 	if cap.Images == nil {
 		cap.Images = []string{}
@@ -410,7 +423,22 @@ func (a *Agent) buildImageCapability(ctx context.Context) tunnel.Capability {
 	if cap.Limits.Networks == nil {
 		cap.Limits.Networks = []string{}
 	}
-	return cap
+	return cap, true
+}
+
+// buildHeartbeatCapability derives the capability block carried in each
+// host.heartbeat. Unlike hello's buildCapability, when the local wisp /images
+// probe fails this returns nil so the heartbeat can OMIT the capability field
+// entirely — the manager then keeps its last-known state instead of dropping
+// into an empty capability (task #52). Per-tick reads keep the manager's view
+// of images/isolation/gpu/capacity fresh within one heartbeat interval.
+func (a *Agent) buildHeartbeatCapability(ctx context.Context) *tunnel.Capability {
+	cap, ok := a.tryBuildImageCapability(ctx)
+	if !ok {
+		return nil
+	}
+	cap.IsolationLevels, cap.DefaultIsolation = a.isolationCapability(ctx)
+	return &cap
 }
 
 // jitter returns d reduced to a random point in [d/2, d] to spread reconnects.
