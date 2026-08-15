@@ -427,25 +427,87 @@ func (a *Agent) tryBuildImageCapability(ctx context.Context) (tunnel.Capability,
 }
 
 // buildHeartbeatCapability derives the capability block carried in each
-// host.heartbeat and the host status. Unlike hello's buildCapability, when the
-// local wisp /images probe fails this returns (nil, "degraded"):
-//   - the nil capability makes the heartbeat OMIT the capability field entirely
-//     so the manager keeps its last-known state instead of dropping into an
-//     empty capability (task #52);
-//   - the "degraded" status is the explicit upstream signal that this host's
-//     wisp is unreachable right now, so the manager can stop routing new leases
-//     here instead of watching every lease.create fail one-by-one (task #53).
+// host.heartbeat and the host status with a SINGLE GET /images per tick:
+// images/limits/capacity AND the isolation block are read from one response
+// so a transient failure on a second call can never downgrade an
+// operator-gated host's advertised isolation tier (kata/gvisor) to the
+// fallback ["shared"]/"shared" while the rest of the capability block still
+// ships upstream.
+//
+// Contract: if ANY part of the fetch/decode fails, the ENTIRE capability
+// field is omitted (nil, "degraded") — no partially-degraded block ever goes
+// upstream. Per docs/TUNNEL.md host.heartbeat, an absent capability means "no
+// update; keep last known"; the "degraded" status is the explicit signal for
+// the manager to stop routing new leases here (task #53).
 //
 // Per-tick reads double as a wisp health check: when wisp returns, the next
-// tick reports healthy again — no reconnect required.
+// tick reports healthy again — no reconnect required. The single 5s-timeout
+// call keeps total added latency per tick well under the ping interval.
 func (a *Agent) buildHeartbeatCapability(ctx context.Context) (*tunnel.Capability, string) {
-	cap, ok := a.tryBuildImageCapability(ctx)
+	cap, ok := a.tryBuildHeartbeatCapability(ctx)
 	if !ok {
 		a.logger.Warn("local wisp unreachable at heartbeat; reporting host as degraded upstream")
 		return nil, "degraded"
 	}
-	cap.IsolationLevels, cap.DefaultIsolation = a.isolationCapability(ctx)
 	return &cap, ""
+}
+
+// tryBuildHeartbeatCapability performs the single per-tick GET /images and
+// decodes both the top-level capability fields (images/limits/capacity/gpu)
+// and the nested isolation block from the same response body. On any failure
+// (build/transport/non-200/decode) it returns (_, false) so the caller can
+// omit the whole capability field. When wisp responds but reports no
+// isolation levels the safe ["shared"]/"shared" is substituted — that is not
+// a transient failure but a real (if odd) wisp reply, and shared is the
+// always-available level.
+func (a *Agent) tryBuildHeartbeatCapability(ctx context.Context) (tunnel.Capability, bool) {
+	url := strings.TrimRight(a.cfg.WispURL, "/") + "/images"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		a.logger.Warn("wisp /images: build request failed", "error", err)
+		return tunnel.Capability{}, false
+	}
+	resp, err := a.http.Do(req)
+	if err != nil {
+		a.logger.Warn("wisp /images unreachable", "error", err)
+		return tunnel.Capability{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		a.logger.Warn("wisp /images non-200", "status", resp.StatusCode)
+		return tunnel.Capability{}, false
+	}
+	// Decode BOTH the tunnel.Capability fields and wisp's nested "isolation"
+	// block from the same response body. Wisp advertises isolation at
+	// /images.isolation.{supported,default}; the top-level isolation_levels
+	// fields on tunnel.Capability are populated from that nested block below.
+	var doc struct {
+		tunnel.Capability
+		Isolation struct {
+			Supported []string `json:"supported"`
+			Default   string   `json:"default"`
+		} `json:"isolation"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		a.logger.Warn("wisp /images decode failed", "error", err)
+		return tunnel.Capability{}, false
+	}
+	cap := doc.Capability
+	if cap.Images == nil {
+		cap.Images = []string{}
+	}
+	if cap.Limits.Networks == nil {
+		cap.Limits.Networks = []string{}
+	}
+	cap.IsolationLevels = doc.Isolation.Supported
+	cap.DefaultIsolation = doc.Isolation.Default
+	if len(cap.IsolationLevels) == 0 {
+		cap.IsolationLevels = []string{"shared"}
+	}
+	if cap.DefaultIsolation == "" {
+		cap.DefaultIsolation = "shared"
+	}
+	return cap, true
 }
 
 // jitter returns d reduced to a random point in [d/2, d] to spread reconnects.
