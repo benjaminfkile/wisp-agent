@@ -458,12 +458,16 @@ func TestBuildHeartbeatCapabilityWispUnreachable(t *testing.T) {
 
 // TestBuildHeartbeatCapabilityFromWisp is the direct unit test for the happy
 // path: buildHeartbeatCapability returns the same capability shape as hello
-// (images/limits/isolation/capacity present) when wisp responds normally.
+// (images/limits/isolation/capacity present) when wisp responds normally, and
+// the isolation block is derived from the SAME /images response — not a
+// separate capabilities call — so a transient blip on a second call could
+// never downgrade the reported tier.
 func TestBuildHeartbeatCapabilityFromWisp(t *testing.T) {
 	wisps := newMutableImagesServer(`{
 		"images": ["ubuntu:24.04"],
 		"default": "ubuntu:24.04",
 		"limits": {"networks": ["none"]},
+		"isolation": {"supported": ["shared","kata","gvisor"], "default": "kata"},
 		"capacity": {"max_contracts": 8, "active_contracts": 1, "total_cpus": 4, "used_cpus": 0.5, "total_memory_mb": 16384, "used_memory_mb": 1024}
 	}`)
 	t.Cleanup(wisps.Close)
@@ -471,8 +475,6 @@ func TestBuildHeartbeatCapabilityFromWisp(t *testing.T) {
 	cfg := testConfig()
 	cfg.WispURL = wisps.URL
 	a := New(cfg, discardLogger())
-	// stub isolation so we don't need a capabilities endpoint on the mock.
-	a.caps = stubCaps{}
 
 	cap, status := a.buildHeartbeatCapability(context.Background())
 	if cap == nil {
@@ -484,7 +486,183 @@ func TestBuildHeartbeatCapabilityFromWisp(t *testing.T) {
 	if cap.Capacity == nil || cap.Capacity.MaxContracts != 8 {
 		t.Fatalf("capacity = %+v, want MaxContracts=8", cap.Capacity)
 	}
-	if len(cap.IsolationLevels) == 0 {
-		t.Fatalf("isolation levels not populated: %+v", cap)
+	if len(cap.IsolationLevels) != 3 || cap.DefaultIsolation != "kata" {
+		t.Fatalf("isolation not derived from /images response: %+v", cap)
 	}
+	// Exactly one /images fetch: capability and isolation come from the same
+	// response, not two round trips (task #64 AC-219).
+	if got := atomic.LoadInt32(&wisps.imagesHits); got != 1 {
+		t.Fatalf("buildHeartbeatCapability performed %d /images fetches, want exactly 1", got)
+	}
+}
+
+// TestHeartbeatSingleImagesFetchPerTick is the AC-219 anchor: over N
+// heartbeats, the local wisp broker sees EXACTLY N GET /images requests (plus
+// the two fetches hello performs at handshake time). Two per tick — the shape
+// before this fix — would double the failure surface on the hot path.
+func TestHeartbeatSingleImagesFetchPerTick(t *testing.T) {
+	origHB := heartbeatInterval
+	heartbeatInterval = 100 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = origHB })
+
+	wisps := newMutableImagesServer(`{
+		"images": ["ubuntu:24.04"],
+		"default": "ubuntu:24.04",
+		"limits": {"networks": ["none"]},
+		"isolation": {"supported": ["shared","kata"], "default": "kata"},
+		"capacity": {"max_contracts": 4, "active_contracts": 0, "total_cpus": 2, "used_cpus": 0, "total_memory_mb": 4096, "used_memory_mb": 0}
+	}`)
+	t.Cleanup(wisps.Close)
+
+	mgr := newHeartbeatCaptureManager(t)
+	cfg := testConfig()
+	cfg.WispURL = wisps.URL
+	cfg.ManagerURL = mgr.url
+	a := New(cfg, discardLogger())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = a.Run(ctx); close(done) }()
+
+	// Collect the first N heartbeats then cancel so the ticker stops firing
+	// (any in-flight tick still completes; we count them below by draining
+	// remaining frames). Comparing the total /images count against the total
+	// heartbeats delivered proves exactly one fetch per tick.
+	const N = 5
+	for i := 0; i < N; i++ {
+		mgr.waitHeartbeat(t)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("agent did not shut down after cancel")
+	}
+
+	// Drain frames that fired after our loop but before cancel took effect.
+	count := N
+drainLoop:
+	for {
+		select {
+		case <-mgr.rawFrames:
+			count++
+		default:
+			break drainLoop
+		}
+	}
+
+	// Hello performs two /images fetches (image block + isolation block via
+	// wisp.Client.GetCapabilities). Everything after that must be exactly one
+	// per heartbeat tick.
+	const helloFetches = 2
+	want := int32(helloFetches + count)
+	if got := atomic.LoadInt32(&wisps.imagesHits); got != want {
+		t.Fatalf("/images fetches = %d, want %d (%d hello + %d heartbeats × 1/tick)",
+			got, want, helloFetches, count)
+	}
+}
+
+// TestHeartbeatNeverDowngradesIsolationOnTransientFailure is the AC-220
+// anchor: with wisp flipping between success and failure, no heartbeat may
+// carry a capability whose isolation is the fallback ["shared"]/"shared"
+// while the rest of the block ships. Either capability is fully present with
+// the operator-gated tiers, or capability is omitted entirely. Fabricating a
+// partially-degraded block would misrepresent an operator-gated host to the
+// manager for a full heartbeat interval on every wisp blip.
+func TestHeartbeatNeverDowngradesIsolationOnTransientFailure(t *testing.T) {
+	origHB := heartbeatInterval
+	heartbeatInterval = 50 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = origHB })
+
+	fullIsolation := []string{"shared", "kata", "gvisor"}
+	imagesBody := `{
+		"images": ["ubuntu:24.04"],
+		"default": "ubuntu:24.04",
+		"limits": {"networks": ["none"]},
+		"isolation": {"supported": ["shared","kata","gvisor"], "default": "kata"},
+		"capacity": {"max_contracts": 4, "active_contracts": 0, "total_cpus": 2, "used_cpus": 0, "total_memory_mb": 4096, "used_memory_mb": 0}
+	}`
+
+	var mu sync.Mutex
+	imagesOK := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/contracts":
+			_, _ = io.WriteString(w, `{"contracts":[]}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/images":
+			mu.Lock()
+			ok := imagesOK
+			// Flip for the next request to interleave success/failure ticks.
+			imagesOK = !imagesOK
+			mu.Unlock()
+			if !ok {
+				http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, imagesBody)
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mgr := newHeartbeatCaptureManager(t)
+	cfg := testConfig()
+	cfg.WispURL = srv.URL
+	cfg.ManagerURL = mgr.url
+	a := New(cfg, discardLogger())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = a.Run(ctx) }()
+
+	seenPresent, seenOmitted := false, false
+	for i := 0; i < 8; i++ {
+		_, hb := mgr.waitHeartbeat(t)
+		if hb.Capability == nil {
+			// Fetch failed: capability entirely omitted, status must be
+			// "degraded" (task #53 signal preserved).
+			seenOmitted = true
+			if hb.Status != "degraded" {
+				t.Fatalf("heartbeat %d omitted capability but status = %q, want \"degraded\"", i, hb.Status)
+			}
+			continue
+		}
+		// Capability present: isolation MUST be the full operator-gated tier
+		// set from wisp — never the fallback ["shared"] alone. That fallback
+		// with the rest of the block still shipping is the exact downgrade
+		// this test guards against.
+		if !equalStringSets(hb.Capability.IsolationLevels, fullIsolation) {
+			t.Fatalf("heartbeat %d downgraded isolation: got %+v, want %+v (capability present but isolation is the transient-failure fallback)",
+				i, hb.Capability.IsolationLevels, fullIsolation)
+		}
+		if hb.Capability.DefaultIsolation != "kata" {
+			t.Fatalf("heartbeat %d default isolation = %q, want \"kata\"", i, hb.Capability.DefaultIsolation)
+		}
+		seenPresent = true
+	}
+	// Sanity: the mock alternates, so both branches should have been observed.
+	// If one is missing the test wasn't actually exercising the flip.
+	if !seenPresent || !seenOmitted {
+		t.Fatalf("test did not exercise both branches: present=%v omitted=%v", seenPresent, seenOmitted)
+	}
+}
+
+// equalStringSets reports whether a and b contain the same elements
+// (order-insensitive, no duplicates assumed).
+func equalStringSets(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	m := make(map[string]struct{}, len(a))
+	for _, s := range a {
+		m[s] = struct{}{}
+	}
+	for _, s := range b {
+		if _, ok := m[s]; !ok {
+			return false
+		}
+	}
+	return true
 }
