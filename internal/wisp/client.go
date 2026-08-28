@@ -85,11 +85,15 @@ type ExecResponse struct {
 	ExitCode int    `json:"exit_code"`
 }
 
-// GetContractResponse is the body from GET /contracts/{id}.
+// GetContractResponse is the body from GET /contracts/{id}. TTLSecondsRemaining
+// is a pointer so the caller can distinguish "wisp explicitly reported 0
+// seconds left" (TTL reached) from "wisp omitted the field" (unknown), instead
+// of decoding a missing field as 0 and ending every live lease on the next
+// poll if wisp ever stops emitting it.
 type GetContractResponse struct {
 	ContractID          string `json:"contract_id"`
 	Status              string `json:"status"`
-	TTLSecondsRemaining int    `json:"ttl_seconds_remaining"`
+	TTLSecondsRemaining *int   `json:"ttl_seconds_remaining,omitempty"`
 }
 
 // Contract is one entry in the GET /contracts response. Only non-terminal

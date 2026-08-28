@@ -389,7 +389,11 @@ func (b *Bridge) Poll(ctx context.Context) {
 //   - marks a lease as ended-pending when wisp reports it gone (404) or in a
 //     terminal status / no TTL remaining — the entry is retained so the
 //     lease.ended frame can be delivered later (on this tick if the tunnel is
-//     up, or on the next SetSender if not);
+//     up, or on the next SetSender if not). The reason surfaced upstream is
+//     "expired" only when the contract actually expired / hit TTL 0; a 404 or
+//     any other terminal status becomes "lost" (which upstream maps to
+//     container_lost) since the agent cannot tell an out-of-band delete or a
+//     failed container apart from a graceful expiry;
 //   - refreshes a live lease's cached status with what wisp reports, so
 //     Leases() (and thus host.heartbeat) does not lie with the create-time
 //     value forever;
@@ -419,13 +423,16 @@ func (b *Bridge) checkExpiredLeases(ctx context.Context) {
 		var apiErr *wisp.APIError
 		switch {
 		case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound:
-			b.markEnded(leaseID, "expired")
+			// 404 could be a TTL-triggered cleanup OR an out-of-band delete;
+			// the agent cannot tell them apart, so report "lost" (mapped
+			// upstream to container_lost) rather than falsely claim TTL expiry.
+			b.markEnded(leaseID, "lost")
 		case err != nil:
 			// Transient failure: leave the lease in place and retry next tick.
 			continue
 		default:
-			if contractEnded(resp) {
-				b.markEnded(leaseID, "expired")
+			if reason, ended := contractEndedReason(resp); ended {
+				b.markEnded(leaseID, reason)
 			} else {
 				b.refreshStatus(leaseID, resp.Status)
 			}
@@ -493,14 +500,27 @@ func (b *Bridge) flushPendingEnded(sender FrameSender) {
 	}
 }
 
-// contractEnded reports whether a GET /contracts/{id} response indicates the
-// contract is no longer usable.
-func contractEnded(resp wisp.GetContractResponse) bool {
+// contractEndedReason inspects a GET /contracts/{id} response and reports
+// whether the contract is no longer usable, and if so which reason to surface
+// upstream in lease.ended. Only an explicit wisp "expired" status or an
+// explicit non-positive ttl_seconds_remaining counts as "expired"; any other
+// terminal status ("failed", "released", ...) becomes "lost", matching the
+// upstream mapping (expired -> expired, anything else -> container_lost).
+//
+// When ttl_seconds_remaining is absent from the response the lease is treated
+// as still live (the pointer is nil): a wisp that ever stops emitting the
+// field must not end every live lease on the next poll.
+func contractEndedReason(resp wisp.GetContractResponse) (string, bool) {
 	switch resp.Status {
-	case "expired", "ended", "gone", "stopped", "dead", "released", "failed":
-		return true
+	case "expired":
+		return "expired", true
+	case "ended", "gone", "stopped", "dead", "released", "failed":
+		return "lost", true
 	}
-	return resp.TTLSecondsRemaining <= 0
+	if resp.TTLSecondsRemaining != nil && *resp.TTLSecondsRemaining <= 0 {
+		return "expired", true
+	}
+	return "", false
 }
 
 func (b *Bridge) sendError(sender FrameSender, rid uint32, code, message string) {
