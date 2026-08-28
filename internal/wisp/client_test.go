@@ -49,6 +49,40 @@ func TestCreateContractUsesAppToken(t *testing.T) {
 	}
 }
 
+// TestCreateContractExpiresAt is the task #192 anchor: the create response
+// carries expires_at (Unix seconds) so the bridge can decide "expired" vs
+// "lost" from data it already owns rather than fabricating the wall-clock TTL
+// deadline. An absent field decodes as 0 so the bridge can fall back to
+// now+ttl_seconds without ambiguity.
+func TestCreateContractExpiresAt(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int64
+	}{
+		{name: "present", body: `{"contract_id":"c1","token":"ct1","status":"ready","expires_at":1234567}`, want: 1234567},
+		{name: "absent", body: `{"contract_id":"c1","token":"ct1","status":"ready"}`, want: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, "app-token", srv.Client())
+			resp, err := c.CreateContract(context.Background(), CreateContractRequest{Image: "u"})
+			if err != nil {
+				t.Fatalf("CreateContract: %v", err)
+			}
+			if resp.ExpiresAt != tc.want {
+				t.Fatalf("ExpiresAt = %d, want %d", resp.ExpiresAt, tc.want)
+			}
+		})
+	}
+}
+
 func TestCreateContractEnv(t *testing.T) {
 	// env present → included in the POST body; absent → omitted entirely.
 	cases := []struct {
