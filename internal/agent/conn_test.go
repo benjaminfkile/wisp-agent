@@ -25,6 +25,30 @@ func wsURL(httpURL string) string {
 
 var testUpgrader = websocket.Upgrader{}
 
+// newImagesOnlyWispServer returns a minimal wisp mock that serves GET /images
+// with a well-formed body so the agent's hello capability probe succeeds. The
+// tunnel-only tests use it to satisfy the probe without spinning up a real
+// bridge (the log-only handler skips resync, but the capability probe still
+// runs on every connection; task #190 gates hello on it).
+func newImagesOnlyWispServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/images" {
+			http.Error(w, "unexpected", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"images":["ubuntu:24.04"],
+			"default":"ubuntu:24.04",
+			"limits":{"networks":["none"]},
+			"isolation":{"supported":["shared"],"default":"shared"}
+		}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 // TestAgentHandshake verifies the agent dials with the Authorization header,
 // sends a valid hello, and adopts the hello.ack the fake manager returns.
 func TestAgentHandshake(t *testing.T) {
@@ -70,11 +94,15 @@ func TestAgentHandshake(t *testing.T) {
 	cfg := testConfig()
 	cfg.ManagerURL = wsURL(srv.URL)
 	cfg.HostToken = "secret-host-token"
+	// task #190 gates hello on a successful GET /images probe; give the
+	// tunnel-only tests a minimal wisp mock so the probe succeeds without
+	// pulling the full bridge into scope.
+	cfg.WispURL = newImagesOnlyWispServer(t).URL
 
 	sessions := make(chan tunnel.HelloAck, 1)
 	// The tunnel-only tests use a no-op FrameHandler so the agent skips its
 	// wisp resync step (see Agent.runOnce); those tests neither run wisp nor
-	// exercise the bridge, and forcing a real broker in would only add noise.
+	// exercise the bridge beyond the capability probe above.
 	a := New(cfg, discardLogger(), WithFrameHandler(logHandler{logger: discardLogger()}))
 	a.onSession = func(ack tunnel.HelloAck) { sessions <- ack }
 
@@ -150,6 +178,7 @@ func TestAgentReconnectsAfterDrop(t *testing.T) {
 
 	cfg := testConfig()
 	cfg.ManagerURL = wsURL(srv.URL)
+	cfg.WispURL = newImagesOnlyWispServer(t).URL
 
 	a := New(cfg, discardLogger(), WithFrameHandler(logHandler{logger: discardLogger()}))
 
@@ -222,6 +251,7 @@ func TestAgentBacksOffOnSupersede(t *testing.T) {
 
 	cfg := testConfig()
 	cfg.ManagerURL = wsURL(srv.URL)
+	cfg.WispURL = newImagesOnlyWispServer(t).URL
 	// Back off well beyond the test's observation window on supersede.
 	cfg.SupersedeBackoff = 30 * time.Second
 
@@ -275,7 +305,10 @@ func TestBuildCapabilityIncludesIsolation(t *testing.T) {
 	cfg.WispURL = wisps.URL
 	a := New(cfg, discardLogger())
 
-	cap := a.buildCapability(context.Background())
+	cap, err := a.buildHelloCapability(context.Background())
+	if err != nil {
+		t.Fatalf("buildHelloCapability: %v", err)
+	}
 	if len(cap.Images) != 1 {
 		t.Fatalf("images not parsed: %+v", cap)
 	}
@@ -312,7 +345,10 @@ func TestBuildCapabilityFromWisp(t *testing.T) {
 	cfg.WispURL = wisp.URL
 	a := New(cfg, discardLogger())
 
-	cap := a.buildCapability(context.Background())
+	cap, err := a.buildHelloCapability(context.Background())
+	if err != nil {
+		t.Fatalf("buildHelloCapability: %v", err)
+	}
 	if len(cap.Images) != 2 || cap.Default != "ubuntu:24.04" {
 		t.Fatalf("images/default not parsed: %+v", cap)
 	}
@@ -348,7 +384,10 @@ func TestBuildCapabilityOSAbsent(t *testing.T) {
 	cfg.WispURL = wisp.URL
 	a := New(cfg, discardLogger())
 
-	cap := a.buildCapability(context.Background())
+	cap, err := a.buildHelloCapability(context.Background())
+	if err != nil {
+		t.Fatalf("buildHelloCapability: %v", err)
+	}
 	if cap.OS != "" {
 		t.Fatalf("absent os should degrade to empty, got %q", cap.OS)
 	}
@@ -357,28 +396,70 @@ func TestBuildCapabilityOSAbsent(t *testing.T) {
 	}
 }
 
-// TestBuildCapabilityFallback verifies a minimal, non-null capability when wisp
-// is unreachable AND that a failed probe never fabricates isolation levels
-// (task #178). Reporting ["shared"] on a bare transport failure would
-// silently downgrade an operator-gated host to the always-available tier;
-// leaving IsolationLevels empty tells the manager "capability unknown"
-// instead.
-func TestBuildCapabilityFallback(t *testing.T) {
+// TestBuildHelloCapabilityOnWispDownErrors is the task #190 anchor: when the
+// local wisp broker is unreachable, buildHelloCapability MUST return a
+// non-nil error after exhausting its bounded retry sequence. The old
+// fallback path fabricated an empty-isolation capability that wisper-api
+// silently normalized to ["shared"] and persisted, downgrading operator-gated
+// hosts on any wisp blip. The new contract is: the caller drops the
+// WebSocket and redials, so no hello is ever sent with a fabricated capability.
+func TestBuildHelloCapabilityOnWispDownErrors(t *testing.T) {
 	cfg := testConfig()
 	cfg.WispURL = "http://127.0.0.1:1" // nothing listening
 	a := New(cfg, discardLogger())
 
-	cap := a.buildCapability(context.Background())
-	if cap.Images == nil || cap.Limits.Networks == nil {
-		t.Fatalf("fallback capability must have non-nil slices: %+v", cap)
+	_, err := a.buildHelloCapability(context.Background())
+	if err == nil {
+		t.Fatal("buildHelloCapability on wisp-down: err = nil, want non-nil (agent must not fabricate a capability at hello)")
 	}
-	if len(cap.Images) != 0 {
-		t.Fatalf("fallback images should be empty: %+v", cap.Images)
+}
+
+// TestBuildHelloCapabilityRetriesOnTransientFailure asserts a brief /images
+// outage during the hello probe is absorbed by the bounded retry loop and
+// the caller gets a real capability back with no false redial cycle for a blip.
+// This mirrors TestAgentResyncRetriesOnTransientFailure: same retry policy,
+// same intent (avoid dropping the connection over a transient wisp blip).
+func TestBuildHelloCapabilityRetriesOnTransientFailure(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/images" {
+			http.Error(w, "unexpected", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		hits++
+		n := hits
+		mu.Unlock()
+		if n <= 2 {
+			http.Error(w, `{"error":"transient"}`, http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"images":["ubuntu:24.04"],
+			"default":"ubuntu:24.04",
+			"limits":{"networks":["none"]},
+			"isolation":{"supported":["shared","kata","gvisor"],"default":"kata"}
+		}`))
+	}))
+	defer srv.Close()
+
+	cfg := testConfig()
+	cfg.WispURL = srv.URL
+	a := New(cfg, discardLogger())
+
+	cap, err := a.buildHelloCapability(context.Background())
+	if err != nil {
+		t.Fatalf("buildHelloCapability: %v", err)
 	}
-	if len(cap.IsolationLevels) != 0 {
-		t.Fatalf("fallback isolation_levels must be empty (capability unknown), got %+v", cap.IsolationLevels)
+	if len(cap.IsolationLevels) != 3 || cap.DefaultIsolation != "kata" {
+		t.Fatalf("recovered capability isolation = %+v / %q, want the operator-gated tiers back", cap.IsolationLevels, cap.DefaultIsolation)
 	}
-	if cap.DefaultIsolation != "" {
-		t.Fatalf("fallback default_isolation must be empty (capability unknown), got %q", cap.DefaultIsolation)
+	mu.Lock()
+	got := hits
+	mu.Unlock()
+	if got < 3 {
+		t.Fatalf("expected at least 3 GET /images calls (2 failures + 1 success), got %d", got)
 	}
 }

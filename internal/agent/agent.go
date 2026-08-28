@@ -45,6 +45,19 @@ const (
 	resyncMaxAttempts    = 5
 )
 
+// Hello capability probe retry policy: identical shape to the resync retry
+// policy above. The agent must never send a hello it cannot back with a real
+// GET /images probe. An empty isolation_levels at hello is normalized to
+// ["shared"] by wisper-api and persisted, silently downgrading an
+// operator-gated host on any wisp blip. A brief bounded retry covers transient
+// failures; on exhaustion the caller drops the WebSocket and the reconnect
+// loop redials from scratch, exactly like a failed resync.
+const (
+	capabilityInitialBackoff = 100 * time.Millisecond
+	capabilityMaxBackoff     = 2 * time.Second
+	capabilityMaxAttempts    = 5
+)
+
 // Advertised capacity defaults, used until config/host introspection supplies
 // real ceilings.
 const (
@@ -249,7 +262,17 @@ func (a *Agent) runOnce(ctx context.Context) (handshaked bool, err error) {
 		}
 	}
 
-	cap := a.buildCapability(ctx)
+	// Probe wisp's capability from GET /images BEFORE sending hello, on the
+	// same principle as resync: an unknown-capability hello (empty
+	// isolation_levels / blank default_isolation) is normalized by wisper-api
+	// to ["shared"]/"shared" and persisted, silently downgrading an
+	// operator-gated host on any wisp blip. If the probe ultimately fails we
+	// abandon this connection rather than send a hello we cannot back; the
+	// reconnect loop redials with its own backoff (task #190).
+	cap, err := a.buildHelloCapability(ctx)
+	if err != nil {
+		return false, err
+	}
 	hello := tunnel.NewHello(version.Version, "unknown", cap, a.capacity(cap))
 	if err := c.writeJSON(hello); err != nil {
 		return false, err
@@ -333,26 +356,44 @@ func (a *Agent) capacity(cap tunnel.Capability) tunnel.Capacity {
 	return tunnel.Capacity{MaxLeases: maxLeases, MaxStreams: defaultMaxStreams}
 }
 
-// buildCapability derives the hello capability from the local wisp broker with
-// the SAME single GET /images fetch the heartbeat uses (task #178): images,
-// limits, gpu, capacity, and isolation all come from one response, so a
-// transient failure on a second call can never downgrade an operator-gated
-// host's advertised isolation tier (kata/gvisor) to a fabricated ["shared"]
-// at handshake time. On any wisp failure the returned capability is minimal
-// and, critically, carries NO fabricated isolation: IsolationLevels is empty
-// and DefaultIsolation is "" so the manager reads "capability unknown"
-// instead of the false-positive shared tier the two-call path used to send.
-// The hello wire shape requires a non-null capability block, so the field is
-// still present with empty images/limits/isolation on the failure path.
-func (a *Agent) buildCapability(ctx context.Context) tunnel.Capability {
-	if cap, ok := a.tryBuildCapability(ctx); ok {
-		return cap
+// buildHelloCapability derives the hello capability from the local wisp broker
+// with the SAME single GET /images fetch the heartbeat uses (task #178) but
+// with a bounded retry sequence around it (task #190). The agent must never
+// send a hello it cannot back with a real probe: an unknown-capability hello
+// (empty isolation_levels / blank default_isolation) is normalized by
+// wisper-api at hello time to ["shared"]/"shared" and persisted, which
+// silently downgrades an operator-gated host (kata/gvisor) to the
+// always-available tier on any wisp blip. On exhaustion the caller drops the
+// WebSocket and the reconnect loop redials from scratch, exactly like a
+// failed resync.
+func (a *Agent) buildHelloCapability(ctx context.Context) (tunnel.Capability, error) {
+	backoff := capabilityInitialBackoff
+	var lastErr error
+	for attempt := 1; attempt <= capabilityMaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return tunnel.Capability{}, err
+		}
+		cap, err := a.tryBuildCapability(ctx)
+		if err == nil {
+			return cap, nil
+		}
+		lastErr = err
+		a.logger.Warn("wisp /images probe for hello failed; retrying",
+			"attempt", attempt, "max", capabilityMaxAttempts, "error", err)
+		if attempt == capabilityMaxAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return tunnel.Capability{}, ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > capabilityMaxBackoff {
+			backoff = capabilityMaxBackoff
+		}
 	}
-	return tunnel.Capability{
-		Images:          []string{},
-		Limits:          tunnel.CapabilityLimits{Networks: []string{}},
-		IsolationLevels: []string{},
-	}
+	return tunnel.Capability{}, fmt.Errorf("wisp /images probe failed after %d attempts: %w", capabilityMaxAttempts, lastErr)
 }
 
 // buildHeartbeatCapability derives the capability block carried in each
@@ -371,11 +412,14 @@ func (a *Agent) buildCapability(ctx context.Context) tunnel.Capability {
 //
 // Per-tick reads double as a wisp health check: when wisp returns, the next
 // tick reports healthy again — no reconnect required. The single 5s-timeout
-// call keeps total added latency per tick well under the ping interval.
+// call keeps total added latency per tick well under the ping interval. The
+// heartbeat path is deliberately all-or-nothing (single attempt, no retry):
+// the manager keeps its last-known capability on a missed tick, so a brief
+// blip does not need a retry loop the way hello does (task #190).
 func (a *Agent) buildHeartbeatCapability(ctx context.Context) (*tunnel.Capability, string) {
-	cap, ok := a.tryBuildCapability(ctx)
-	if !ok {
-		a.logger.Warn("local wisp unreachable at heartbeat; reporting host as degraded upstream")
+	cap, err := a.tryBuildCapability(ctx)
+	if err != nil {
+		a.logger.Warn("local wisp unreachable at heartbeat; reporting host as degraded upstream", "error", err)
 		return nil, "degraded"
 	}
 	return &cap, ""
@@ -385,28 +429,24 @@ func (a *Agent) buildHeartbeatCapability(ctx context.Context) (*tunnel.Capabilit
 // (task #178) and every heartbeat tick (task #64), decoding both the
 // top-level capability fields (images/limits/capacity/gpu) and the nested
 // isolation block from the same response body. On any failure
-// (build/transport/non-200/decode) it returns (_, false) so the caller can
-// decide whether to omit the capability entirely (heartbeat) or ship a
-// minimal, isolation-empty block (hello). When wisp responds but reports no
-// isolation levels the safe ["shared"]/"shared" is substituted; that is not
-// a transient failure but a real (if odd) wisp reply, and shared is the
-// always-available level.
-func (a *Agent) tryBuildCapability(ctx context.Context) (tunnel.Capability, bool) {
+// (build/transport/non-200/decode) it returns a non-nil error so the caller
+// can decide whether to retry (hello) or omit the capability entirely
+// (heartbeat). When wisp responds but reports no isolation levels the safe
+// ["shared"]/"shared" is substituted; that is not a transient failure but a
+// real (if odd) wisp reply, and shared is the always-available level.
+func (a *Agent) tryBuildCapability(ctx context.Context) (tunnel.Capability, error) {
 	url := strings.TrimRight(a.cfg.WispURL, "/") + "/images"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		a.logger.Warn("wisp /images: build request failed", "error", err)
-		return tunnel.Capability{}, false
+		return tunnel.Capability{}, fmt.Errorf("wisp /images: build request: %w", err)
 	}
 	resp, err := a.http.Do(req)
 	if err != nil {
-		a.logger.Warn("wisp /images unreachable", "error", err)
-		return tunnel.Capability{}, false
+		return tunnel.Capability{}, fmt.Errorf("wisp /images unreachable: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		a.logger.Warn("wisp /images non-200", "status", resp.StatusCode)
-		return tunnel.Capability{}, false
+		return tunnel.Capability{}, fmt.Errorf("wisp /images non-200: status %d", resp.StatusCode)
 	}
 	// Decode BOTH the tunnel.Capability fields and wisp's nested "isolation"
 	// block from the same response body. Wisp advertises isolation at
@@ -420,8 +460,7 @@ func (a *Agent) tryBuildCapability(ctx context.Context) (tunnel.Capability, bool
 		} `json:"isolation"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
-		a.logger.Warn("wisp /images decode failed", "error", err)
-		return tunnel.Capability{}, false
+		return tunnel.Capability{}, fmt.Errorf("wisp /images decode: %w", err)
 	}
 	cap := doc.Capability
 	if cap.Images == nil {
@@ -438,7 +477,7 @@ func (a *Agent) tryBuildCapability(ctx context.Context) (tunnel.Capability, bool
 	if cap.DefaultIsolation == "" {
 		cap.DefaultIsolation = "shared"
 	}
-	return cap, true
+	return cap, nil
 }
 
 // jitter returns d reduced to a random point in [d/2, d] to spread reconnects.
