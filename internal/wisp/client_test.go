@@ -147,7 +147,8 @@ func TestGetContract(t *testing.T) {
 			http.Error(w, "unexpected", http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(GetContractResponse{ContractID: "c1", Status: "ready", TTLSecondsRemaining: 42})
+		ttl := 42
+		_ = json.NewEncoder(w).Encode(GetContractResponse{ContractID: "c1", Status: "ready", TTLSecondsRemaining: &ttl})
 	}))
 	defer srv.Close()
 
@@ -156,8 +157,34 @@ func TestGetContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetContract: %v", err)
 	}
-	if resp.Status != "ready" || resp.TTLSecondsRemaining != 42 {
+	if resp.Status != "ready" || resp.TTLSecondsRemaining == nil || *resp.TTLSecondsRemaining != 42 {
 		t.Fatalf("response = %+v", resp)
+	}
+}
+
+// TestGetContractAbsentTTLDecodesAsNil is the anchor for task #179: when wisp
+// omits ttl_seconds_remaining from the response body, the client must decode
+// TTLSecondsRemaining as nil (field absent) rather than 0, so the bridge can
+// distinguish "TTL unknown" from "TTL exhausted" instead of falsely ending
+// every live lease on the next poll if wisp ever stops emitting the field.
+func TestGetContractAbsentTTLDecodesAsNil(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "unexpected", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"contract_id":"c1","status":"running"}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "app-token", srv.Client())
+	resp, err := c.GetContract(context.Background(), "c1")
+	if err != nil {
+		t.Fatalf("GetContract: %v", err)
+	}
+	if resp.TTLSecondsRemaining != nil {
+		t.Fatalf("TTLSecondsRemaining = %v, want nil (absent field must decode as nil)", *resp.TTLSecondsRemaining)
 	}
 }
 

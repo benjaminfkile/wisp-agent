@@ -88,7 +88,7 @@ type fakeWisp struct {
 	execStderr   string
 	execExit     int
 	getStatus    string // status body for GET /contracts/{id}
-	getTTL       int    // ttl_seconds_remaining for GET
+	getTTL       *int   // ttl_seconds_remaining for GET; nil omits the field entirely
 	getNotFound  bool   // GET returns 404 when true
 	// listContracts is the response body for GET /contracts (used by Resync).
 	// nil → empty {"contracts":[]}; a fixed slice replays it verbatim. Bump
@@ -669,6 +669,9 @@ func TestBridgeResyncPropagatesError(t *testing.T) {
 }
 
 func TestBridgeTTLExpiry(t *testing.T) {
+	// wisp reports the contract gone (404). The agent cannot tell a
+	// TTL-triggered cleanup from an out-of-band delete apart, so the surfaced
+	// reason is "lost" (mapped to container_lost upstream), not "expired".
 	fw := &fakeWisp{getNotFound: true}
 	b, srv := newTestBridge(t, fw)
 	defer srv.Close()
@@ -681,7 +684,40 @@ func TestBridgeTTLExpiry(t *testing.T) {
 	sender.waitFor(t, 2)
 
 	// Wire the active sender and run one expiry check: wisp reports the contract
-	// gone (404) → lease.ended is pushed and the lease is dropped.
+	// gone (404) → lease.ended{reason:"lost"} is pushed and the lease is dropped.
+	b.SetSender(sender)
+	b.checkExpiredLeases(context.Background())
+
+	frames := sender.waitFor(t, 3)
+	ended, ok := frames[2].(tunnel.LeaseEnded)
+	if !ok {
+		t.Fatalf("frame[2] = %T, want LeaseEnded", frames[2])
+	}
+	if ended.LeaseID != "l1" || ended.Reason != "lost" {
+		t.Fatalf("lease.ended = %+v, want reason \"lost\" for 404 (container may have been deleted out-of-band)", ended)
+	}
+	if leases := b.Leases(); len(leases) != 0 {
+		t.Fatalf("gone lease should be dropped: %+v", leases)
+	}
+}
+
+// TestBridgeTTLExpiryExpiredStatus is the positive anchor for the "expired"
+// reason: when wisp explicitly reports the contract's TTL as reached, the
+// surfaced reason MUST be "expired" (not "lost"), so the manager can bucket a
+// graceful TTL expiry apart from container_lost.
+func TestBridgeTTLExpiryExpiredStatus(t *testing.T) {
+	zero := 0
+	fw := &fakeWisp{getStatus: "running", getTTL: &zero}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
 	b.SetSender(sender)
 	b.checkExpiredLeases(context.Background())
 
@@ -691,18 +727,82 @@ func TestBridgeTTLExpiry(t *testing.T) {
 		t.Fatalf("frame[2] = %T, want LeaseEnded", frames[2])
 	}
 	if ended.LeaseID != "l1" || ended.Reason != "expired" {
-		t.Fatalf("lease.ended = %+v", ended)
+		t.Fatalf("lease.ended = %+v, want reason \"expired\" when TTL reaches 0", ended)
 	}
-	if leases := b.Leases(); len(leases) != 0 {
-		t.Fatalf("expired lease should be dropped: %+v", leases)
+}
+
+// TestBridgeTTLExpiryTerminalStatus is the counter-anchor: a non-"expired"
+// terminal status ("failed", "dead", ...) means the container died for a
+// non-TTL reason, so the surfaced reason is "lost" (container_lost upstream),
+// not the false "expired" the old code emitted for every terminal state.
+func TestBridgeTTLExpiryTerminalStatus(t *testing.T) {
+	ttl := 3600
+	fw := &fakeWisp{getStatus: "failed", getTTL: &ttl}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
+	b.SetSender(sender)
+	b.checkExpiredLeases(context.Background())
+
+	frames := sender.waitFor(t, 3)
+	ended, ok := frames[2].(tunnel.LeaseEnded)
+	if !ok {
+		t.Fatalf("frame[2] = %T, want LeaseEnded", frames[2])
+	}
+	if ended.LeaseID != "l1" || ended.Reason != "lost" {
+		t.Fatalf("lease.ended = %+v, want reason \"lost\" for non-expired terminal status", ended)
+	}
+}
+
+// TestBridgeTTLAbsentDoesNotEndLease is the anchor for the ttl_seconds_remaining
+// presence check: if wisp ever omits the field from GET /contracts/{id},
+// contractEndedReason must NOT treat a missing value as 0 and end every live
+// lease on the next poll. The lease stays live and its status is refreshed.
+func TestBridgeTTLAbsentDoesNotEndLease(t *testing.T) {
+	// getTTL is left nil → the fake omits ttl_seconds_remaining from the body.
+	fw := &fakeWisp{getStatus: "running"}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1}, LeaseID: "l1",
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+	frameCountAfterCreate := len(sender.frames())
+
+	b.SetSender(sender)
+	b.checkExpiredLeases(context.Background())
+
+	// No lease.ended must have been sent: the lease is still live.
+	for i, f := range sender.frames()[frameCountAfterCreate:] {
+		if _, ok := f.(tunnel.LeaseEnded); ok {
+			t.Fatalf("frame[%d] = LeaseEnded on missing ttl_seconds_remaining; would end every live lease if wisp ever omits the field",
+				frameCountAfterCreate+i)
+		}
+	}
+	// The lease is still in the live map and its status reflects wisp's view.
+	leases := b.Leases()
+	if len(leases) != 1 || leases[0].LeaseID != "l1" || leases[0].Status != "running" {
+		t.Fatalf("Leases() = %+v, want single live lease with refreshed status", leases)
 	}
 }
 
 // TestBridgeLeaseEndedDeferredWhenTunnelDown is the AC-172 anchor: when the
-// TTL poller detects an expired lease and no sender is available (tunnel is
+// TTL poller detects a lease is gone and no sender is available (tunnel is
 // down), the lease.ended MUST NOT be lost. The entry stays pending — invisible
 // to the heartbeat's live-lease list — until the next SetSender flushes it.
-// The lease is only dropped from the map after the send succeeds.
+// The lease is only dropped from the map after the send succeeds. The reason
+// for a 404 is "lost" (mapped to container_lost upstream) so an out-of-band
+// delete is not mislabeled as a graceful TTL expiry.
 func TestBridgeLeaseEndedDeferredWhenTunnelDown(t *testing.T) {
 	fw := &fakeWisp{getNotFound: true}
 	b, srv := newTestBridge(t, fw)
@@ -720,7 +820,7 @@ func TestBridgeLeaseEndedDeferredWhenTunnelDown(t *testing.T) {
 	frameCountAfterCreate := len(sender.frames())
 
 	// Poll with the tunnel still down (activeSender is nil). The lease is
-	// discovered expired but the lease.ended cannot be sent yet.
+	// discovered gone but the lease.ended cannot be sent yet.
 	b.checkExpiredLeases(context.Background())
 
 	// Ended-pending leases must be excluded from the heartbeat live-lease list
@@ -742,8 +842,8 @@ func TestBridgeLeaseEndedDeferredWhenTunnelDown(t *testing.T) {
 	if !ok {
 		t.Fatalf("last frame = %T, want LeaseEnded", frames[len(frames)-1])
 	}
-	if ended.LeaseID != "l1" || ended.Reason != "expired" {
-		t.Fatalf("lease.ended = %+v", ended)
+	if ended.LeaseID != "l1" || ended.Reason != "lost" {
+		t.Fatalf("lease.ended = %+v, want reason \"lost\" for 404", ended)
 	}
 
 	// After successful delivery the entry is removed entirely — it must never
@@ -837,7 +937,8 @@ func TestBridgeLeaseStatusRefreshedByPoller(t *testing.T) {
 	// wisp reports the lease as still running at create (status "ready" in the
 	// stub), then transitions to a new non-terminal status "running" that the
 	// poller must propagate into the map.
-	fw := &fakeWisp{getStatus: "running", getTTL: 3600}
+	ttl := 3600
+	fw := &fakeWisp{getStatus: "running", getTTL: &ttl}
 	b, srv := newTestBridge(t, fw)
 	defer srv.Close()
 
