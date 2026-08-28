@@ -58,8 +58,9 @@ type Capability struct {
 	Limits CapabilityLimits `json:"limits"`
 	// IsolationLevels lists the isolation levels this host's wisp can serve
 	// (e.g. ["shared","vm"]); DefaultIsolation is the level wisp applies when a
-	// lease requests none. Sourced from wisp's capabilities endpoint. When that
-	// read fails the agent reports the conservative ["shared"]/"shared".
+	// lease requests none. Sourced from the "isolation" block of wisp's GET
+	// /images document. When that read fails the agent reports the
+	// conservative ["shared"]/"shared".
 	IsolationLevels  []string `json:"isolation_levels"`
 	DefaultIsolation string   `json:"default_isolation"`
 	// Gpu is the host's GPU capability block from wisp's GET /images, forwarded

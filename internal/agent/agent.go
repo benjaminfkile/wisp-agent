@@ -105,7 +105,7 @@ type resyncer interface {
 type Option func(*Agent)
 
 // WithFrameHandler installs a custom inbound FrameHandler in place of the
-// Phase-1 no-op logging handler.
+// default wisp Bridge.
 func WithFrameHandler(h FrameHandler) Option {
 	return func(a *Agent) { a.handler = h }
 }

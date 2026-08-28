@@ -182,7 +182,8 @@ func (b *Bridge) HandleControl(sender FrameSender, env tunnel.Envelope, raw []by
 
 // HandleBinary routes an inbound binary stream frame. Channel 0 (stdin) carries
 // PTY input for an interactive shell; it is routed to the owning stream by sid.
-// Other channels (exec I/O) are not handled yet.
+// No other inbound channel is defined (streaming exec has no stdin), so any
+// other channel is logged and dropped.
 func (b *Bridge) HandleBinary(_ FrameSender, frame tunnel.BinaryFrame) {
 	if frame.Channel == tunnel.ChannelStdin {
 		b.routeStdin(frame)

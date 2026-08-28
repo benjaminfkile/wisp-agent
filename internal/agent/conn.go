@@ -202,7 +202,7 @@ func (c *conn) readPump() error {
 
 // routeControl dispatches a decoded control frame. Frames this connection owns
 // are handled inline; lease/exec/shell/stream frames are delegated to the
-// pluggable FrameHandler (a no-op in Phase 1).
+// pluggable FrameHandler (the wisp Bridge by default).
 func (c *conn) routeControl(env tunnel.Envelope, raw []byte) {
 	switch env.Type {
 	case tunnel.TypeError:
