@@ -498,8 +498,10 @@ func TestBuildHeartbeatCapabilityFromWisp(t *testing.T) {
 
 // TestHeartbeatSingleImagesFetchPerTick is the AC-219 anchor: over N
 // heartbeats, the local wisp broker sees EXACTLY N GET /images requests (plus
-// the two fetches hello performs at handshake time). Two per tick — the shape
-// before this fix — would double the failure surface on the hot path.
+// the ONE fetch hello performs at handshake time; task #178 collapsed the
+// old two-call hello path into the same single-fetch builder). Two per tick,
+// the shape before that fix, would double the failure surface on the hot
+// path.
 func TestHeartbeatSingleImagesFetchPerTick(t *testing.T) {
 	origHB := heartbeatInterval
 	heartbeatInterval = 100 * time.Millisecond
@@ -551,10 +553,14 @@ drainLoop:
 		}
 	}
 
-	// Hello performs two /images fetches (image block + isolation block via
-	// wisp.Client.GetCapabilities). Everything after that must be exactly one
-	// per heartbeat tick.
-	const helloFetches = 2
+	// Hello performs exactly one /images fetch (task #178 collapsed the old
+	// two-call hello path into the same single-fetch builder the heartbeat
+	// uses). Everything after that must be exactly one per heartbeat tick.
+	//
+	// The pre-fix shape was two hello fetches (image block plus a separate
+	// wisp.Client.GetCapabilities call for isolation); collapsing to one is
+	// what this test now anchors.
+	const helloFetches = 1
 	want := int32(helloFetches + count)
 	if got := atomic.LoadInt32(&wisps.imagesHits); got != want {
 		t.Fatalf("/images fetches = %d, want %d (%d hello + %d heartbeats × 1/tick)",
