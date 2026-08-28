@@ -59,8 +59,13 @@ type Capability struct {
 	// IsolationLevels lists the isolation levels this host's wisp can serve
 	// (e.g. ["shared","vm"]); DefaultIsolation is the level wisp applies when a
 	// lease requests none. Sourced from the "isolation" block of wisp's GET
-	// /images document. When that read fails the agent reports the
-	// conservative ["shared"]/"shared".
+	// /images document. When that read fails at hello the agent NEVER
+	// fabricates a fallback here (wisper-api normalizes an empty list to
+	// ["shared"] and persists it, downgrading operator-gated hosts): the hello
+	// path retries the probe with backoff and, on exhaustion, drops the
+	// WebSocket and redials. In the heartbeat path a failed read omits the
+	// entire capability field and sets HostHeartbeat.Status to "degraded" so
+	// the manager keeps its last-known posture.
 	IsolationLevels  []string `json:"isolation_levels"`
 	DefaultIsolation string   `json:"default_isolation"`
 	// Gpu is the host's GPU capability block from wisp's GET /images, forwarded

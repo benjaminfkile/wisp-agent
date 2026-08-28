@@ -301,23 +301,41 @@ func TestHeartbeatCapacityRefreshWithoutReconnect(t *testing.T) {
 
 // TestHeartbeatOmitsCapabilityWhenWispDown is the AC-170 anchor: when the local
 // wisp broker's /images probe fails at heartbeat time, the capability field is
-// entirely absent from the wire — not a fabricated minimal one. That lets the
+// entirely absent from the wire (not a fabricated minimal one). That lets the
 // manager keep its last-known state instead of dropping into an empty
 // capability the moment wisp blips. The resync path (GET /contracts) still
-// works so the session comes up in the first place; only /images is flapping.
+// works so the session comes up in the first place; the hello probe (first
+// /images hit) succeeds so we get a session at all (task #190 gates hello on
+// a real probe); every subsequent /images call fails, exercising the
+// heartbeat's per-tick capability fetch.
 func TestHeartbeatOmitsCapabilityWhenWispDown(t *testing.T) {
 	origHB := heartbeatInterval
 	heartbeatInterval = 50 * time.Millisecond
 	t.Cleanup(func() { heartbeatInterval = origHB })
 
-	// Split-mock: /contracts returns an empty live-lease set (so resync passes
-	// and hello can be sent), but /images returns 500 (so the heartbeat's
-	// per-tick capability fetch fails and must OMIT the capability field).
+	// Split-mock: /contracts returns an empty live-lease set (so resync
+	// passes and hello can be sent). /images serves a healthy body for the
+	// first call (satisfying the hello capability probe that task #190 now
+	// gates hello on) and returns 500 for every call after that, so the
+	// heartbeat's per-tick capability fetch fails and must OMIT the
+	// capability field.
+	var imagesCalls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/contracts":
 			_, _ = io.WriteString(w, `{"contracts":[]}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/images":
+			if atomic.AddInt32(&imagesCalls, 1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{
+					"images":["ubuntu:24.04"],
+					"default":"ubuntu:24.04",
+					"limits":{"networks":["none"]},
+					"isolation":{"supported":["shared"],"default":"shared"},
+					"capacity":{"max_contracts":4,"active_contracts":0,"total_cpus":2,"used_cpus":0,"total_memory_mb":4096,"used_memory_mb":0}
+				}`)
+				return
+			}
 			http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
 		default:
 			http.Error(w, "unexpected", http.StatusBadRequest)
@@ -335,45 +353,65 @@ func TestHeartbeatOmitsCapabilityWhenWispDown(t *testing.T) {
 	defer cancel()
 	go func() { _ = a.Run(ctx) }()
 
-	raw, hb := mgr.waitHeartbeat(t)
-	if hb.Capability != nil {
-		t.Fatalf("wisp-down heartbeat must omit capability, got %+v\n raw: %s", hb.Capability, raw)
-	}
-	if strings.Contains(string(raw), `"capability"`) {
-		t.Fatalf("wisp-down heartbeat wire must not carry a capability key\n raw: %s", raw)
-	}
-	// The heartbeat itself still goes out — only capability is dropped.
-	if !strings.Contains(string(raw), `"t":"host.heartbeat"`) {
-		t.Fatalf("heartbeat frame not sent\n raw: %s", raw)
-	}
-	// The wisp-down heartbeat must also carry the explicit "degraded" status
-	// so the manager stops routing new leases here (task #53 AC-174).
-	if hb.Status != "degraded" {
-		t.Fatalf("wisp-down heartbeat status = %q, want \"degraded\"", hb.Status)
-	}
-	if !strings.Contains(string(raw), `"status":"degraded"`) {
-		t.Fatalf("wisp-down heartbeat wire missing status=degraded\n raw: %s", raw)
+	// The first heartbeat after hello must show the wisp-down handling.
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for wisp-down heartbeat")
+		case raw := <-mgr.rawFrames:
+			var hb tunnel.HostHeartbeat
+			if err := json.Unmarshal(raw, &hb); err != nil {
+				t.Fatalf("decode heartbeat: %v", err)
+			}
+			if hb.Capability != nil {
+				// A heartbeat can slip in that races the /images call before
+				// the mock flips; keep waiting for the wisp-down one.
+				continue
+			}
+			if strings.Contains(string(raw), `"capability"`) {
+				t.Fatalf("wisp-down heartbeat wire must not carry a capability key\n raw: %s", raw)
+			}
+			// The heartbeat itself still goes out; only capability is dropped.
+			if !strings.Contains(string(raw), `"t":"host.heartbeat"`) {
+				t.Fatalf("heartbeat frame not sent\n raw: %s", raw)
+			}
+			// The wisp-down heartbeat must also carry the explicit "degraded"
+			// status so the manager stops routing new leases here (task #53).
+			if hb.Status != "degraded" {
+				t.Fatalf("wisp-down heartbeat status = %q, want \"degraded\"", hb.Status)
+			}
+			if !strings.Contains(string(raw), `"status":"degraded"`) {
+				t.Fatalf("wisp-down heartbeat wire missing status=degraded\n raw: %s", raw)
+			}
+			return
+		}
 	}
 }
 
 // TestHeartbeatStatusDegradedRecoversWhenWispReturns is the AC-174 anchor: an
-// agent that comes up with the local wisp broker down must (a) flag the host
+// agent whose local wisp broker goes down mid-session must (a) flag the host
 // as degraded in the very next heartbeat so the manager stops routing new
-// leases here, and (b) clear the degraded flag automatically once wisp returns
-// — no agent restart required.
+// leases here, and (b) clear the degraded flag automatically once wisp
+// returns (no agent restart required). Hello runs first with wisp healthy
+// (task #190 gates hello on a real probe), then the mock flips /images
+// down, then back up, so we exercise both the degrade and the recovery in a
+// single session.
 func TestHeartbeatStatusDegradedRecoversWhenWispReturns(t *testing.T) {
 	origHB := heartbeatInterval
 	heartbeatInterval = 50 * time.Millisecond
 	t.Cleanup(func() { heartbeatInterval = origHB })
 
-	// Split-mock: /contracts always works (so resync passes and hello can be
-	// sent), while /images fails until we flip it back on mid-run.
+	// Split-mock: /contracts always works. /images starts healthy so hello
+	// can be sent; the test flips it to failing (heartbeat degrades) and
+	// then back to healthy (heartbeat recovers) mid-run.
 	var mu sync.Mutex
-	imagesOK := false
+	imagesOK := true
 	imagesBody := `{
 		"images": ["ubuntu:24.04"],
 		"default": "ubuntu:24.04",
 		"limits": {"networks": ["none"]},
+		"isolation": {"supported": ["shared"], "default": "shared"},
 		"capacity": {"max_contracts": 4, "active_contracts": 0, "total_cpus": 2, "used_cpus": 0, "total_memory_mb": 4096, "used_memory_mb": 0}
 	}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -407,24 +445,43 @@ func TestHeartbeatStatusDegradedRecoversWhenWispReturns(t *testing.T) {
 	defer cancel()
 	go func() { _ = a.Run(ctx) }()
 
-	// Phase 1 — wisp still down: heartbeat must carry status="degraded" and
-	// omit capability.
-	raw, hb := mgr.waitHeartbeat(t)
-	if hb.Status != "degraded" {
-		t.Fatalf("wisp-down heartbeat status = %q, want \"degraded\"\n raw: %s", hb.Status, raw)
+	// Phase 1 (wisp healthy): at least one heartbeat carries a capability
+	// block (proves the session is established through hello and the
+	// heartbeat path is fetching /images).
+	_, hb := mgr.waitHeartbeat(t)
+	if hb.Capability == nil {
+		t.Fatalf("healthy-phase heartbeat must carry capability, got %+v", hb)
 	}
-	if hb.Capability != nil {
-		t.Fatalf("wisp-down heartbeat must omit capability, got %+v", hb.Capability)
+	if hb.Status != "" {
+		t.Fatalf("healthy-phase heartbeat status = %q, want empty", hb.Status)
 	}
 
-	// Phase 2 — bring wisp back and let subsequent heartbeats settle. The
+	// Phase 2 (flip /images down): the next heartbeat must degrade.
+	mu.Lock()
+	imagesOK = false
+	mu.Unlock()
+	mgr.drainHeartbeats()
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case <-deadline:
+			t.Fatal("heartbeat did not degrade after wisp went down")
+		case hb := <-mgr.heartbeats:
+			if hb.Status == "degraded" && hb.Capability == nil {
+				goto phase3
+			}
+		}
+	}
+phase3:
+	// Phase 3 (bring wisp back) and let subsequent heartbeats settle. The
 	// degraded flag must clear automatically without a reconnect.
 	mu.Lock()
 	imagesOK = true
 	mu.Unlock()
 	mgr.drainHeartbeats()
 
-	deadline := time.After(3 * time.Second)
+	deadline = time.After(3 * time.Second)
 	for {
 		select {
 		case <-deadline:

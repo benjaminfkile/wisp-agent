@@ -116,15 +116,6 @@ type ListContractsResponse struct {
 	Contracts []Contract `json:"contracts"`
 }
 
-// CapabilitiesResponse holds the host wisp's supported isolation levels and
-// default, read from the `isolation` block of the GET /images discovery document
-// (see GetCapabilities). Field names are the snake_case wire fields the agent
-// reports upward to the manager.
-type CapabilitiesResponse struct {
-	IsolationLevels  []string `json:"isolation_levels"`
-	DefaultIsolation string   `json:"default_isolation"`
-}
-
 // APIError is returned for any non-2xx wisp response. It carries the HTTP status
 // and, when present, the wisp {"error": ...} body message.
 type APIError struct {
@@ -189,28 +180,6 @@ func (c *Client) ListContracts(ctx context.Context) ([]Contract, error) {
 		return nil, err
 	}
 	return out.Contracts, nil
-}
-
-// GetCapabilities reads the host wisp's isolation capabilities (supported levels
-// and default) using the app token, from the `isolation` block of its public
-// GET /images discovery document.
-func (c *Client) GetCapabilities(ctx context.Context) (CapabilitiesResponse, error) {
-	// wisp advertises its EFFECTIVE isolation posture on the public GET /images
-	// discovery document, nested under "isolation" (there is no /capabilities
-	// route). Read it there and map it onto CapabilitiesResponse.
-	var doc struct {
-		Isolation struct {
-			Supported []string `json:"supported"`
-			Default   string   `json:"default"`
-		} `json:"isolation"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/images", c.appToken, nil, &doc); err != nil {
-		return CapabilitiesResponse{}, err
-	}
-	return CapabilitiesResponse{
-		IsolationLevels:  doc.Isolation.Supported,
-		DefaultIsolation: doc.Isolation.Default,
-	}, nil
 }
 
 // do performs a single request: it marshals body (when non-nil), sets the bearer

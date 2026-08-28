@@ -386,36 +386,6 @@ func TestListContractsAPIError(t *testing.T) {
 	}
 }
 
-func TestGetCapabilities(t *testing.T) {
-	var gotAuth string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/images" {
-			http.Error(w, "unexpected", http.StatusBadRequest)
-			return
-		}
-		gotAuth = r.Header.Get("Authorization")
-		w.Header().Set("Content-Type", "application/json")
-		// wisp's GET /images discovery document nests isolation posture under "isolation".
-		_, _ = w.Write([]byte(`{"os":"windows","images":["wisp-base"],"default":"wisp-base","isolation":{"supported":["shared","vm"],"default":"shared"}}`))
-	}))
-	defer srv.Close()
-
-	c := NewClient(srv.URL, "app-token", srv.Client())
-	resp, err := c.GetCapabilities(context.Background())
-	if err != nil {
-		t.Fatalf("GetCapabilities: %v", err)
-	}
-	if gotAuth != "Bearer app-token" {
-		t.Fatalf("Authorization = %q, want Bearer app-token", gotAuth)
-	}
-	if len(resp.IsolationLevels) != 2 || resp.IsolationLevels[0] != "shared" || resp.IsolationLevels[1] != "vm" {
-		t.Fatalf("isolation_levels = %+v", resp.IsolationLevels)
-	}
-	if resp.DefaultIsolation != "shared" {
-		t.Fatalf("default_isolation = %q", resp.DefaultIsolation)
-	}
-}
-
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

@@ -34,7 +34,10 @@ func TestBuildImageCapabilityCapacity(t *testing.T) {
 	defer srv.Close()
 
 	a := New(config.Config{WispURL: srv.URL}, discardLogger())
-	cap := a.buildCapability(context.Background())
+	cap, err := a.buildHelloCapability(context.Background())
+	if err != nil {
+		t.Fatalf("buildHelloCapability: %v", err)
+	}
 
 	if cap.Capacity == nil {
 		t.Fatal("capacity block missing from capability")
@@ -77,7 +80,10 @@ func TestBuildImageCapabilityCapacityAbsent(t *testing.T) {
 	defer srv.Close()
 
 	a := New(config.Config{WispURL: srv.URL}, discardLogger())
-	cap := a.buildCapability(context.Background())
+	cap, err := a.buildHelloCapability(context.Background())
+	if err != nil {
+		t.Fatalf("buildHelloCapability: %v", err)
+	}
 
 	if cap.Capacity != nil {
 		t.Fatalf("images without capacity should not report a capacity block, got %+v", cap.Capacity)

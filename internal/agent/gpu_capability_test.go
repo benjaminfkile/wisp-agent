@@ -33,7 +33,10 @@ func TestBuildImageCapabilityGpu(t *testing.T) {
 	defer srv.Close()
 
 	a := New(config.Config{WispURL: srv.URL}, discardLogger())
-	cap := a.buildCapability(context.Background())
+	cap, err := a.buildHelloCapability(context.Background())
+	if err != nil {
+		t.Fatalf("buildHelloCapability: %v", err)
+	}
 
 	if cap.Gpu == nil {
 		t.Fatal("gpu block missing from capability")
@@ -63,30 +66,25 @@ func TestBuildImageCapabilityGpu(t *testing.T) {
 	}
 }
 
-// TestBuildImageCapabilityGpuFallback asserts the wisp-unreachable fallback still
-// produces a well-formed capability: no gpu block (omitted from the wire), and
-// non-null images/limits.
-func TestBuildImageCapabilityGpuFallback(t *testing.T) {
-	// A server that is created then closed yields a valid-but-dead URL, so the
-	// /images probe fails (connection refused) and the minimal fallback is used.
+// TestBuildImageCapabilityGpuOnWispDownErrors is the task #190 counterpart to
+// the former fallback test: buildHelloCapability MUST return an error on
+// wisp-down instead of fabricating a capability with an empty isolation block
+// (or any block at all). The old fabricated-fallback path silently downgraded
+// operator-gated hosts at hello because wisper-api normalizes an empty
+// isolation list to ["shared"] and persists it. The new contract is: if the
+// probe cannot succeed after the bounded retry, the caller drops the
+// WebSocket and redials, so no hello is ever sent with a fabricated capability.
+func TestBuildImageCapabilityGpuOnWispDownErrors(t *testing.T) {
+	// A server that is created then closed yields a valid-but-dead URL, so
+	// every /images probe fails (connection refused) and the retry sequence
+	// exhausts, surfacing an error to the caller.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	url := srv.URL
 	srv.Close()
 
 	a := New(config.Config{WispURL: url}, discardLogger())
-	cap := a.buildCapability(context.Background())
-
-	if cap.Gpu != nil {
-		t.Fatalf("fallback should not report a gpu block, got %+v", cap.Gpu)
-	}
-	if cap.Images == nil || cap.Limits.Networks == nil {
-		t.Fatalf("fallback capability not well-formed: %+v", cap)
-	}
-	b, err := json.Marshal(cap)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if strings.Contains(string(b), `"gpu"`) {
-		t.Errorf("fallback capability must omit gpu\n got: %s", b)
+	_, err := a.buildHelloCapability(context.Background())
+	if err == nil {
+		t.Fatal("buildHelloCapability on wisp-down: err = nil, want non-nil (agent must not fabricate a capability at hello)")
 	}
 }

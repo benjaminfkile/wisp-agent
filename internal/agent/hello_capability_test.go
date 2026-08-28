@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -103,10 +102,13 @@ func (m *helloCaptureManager) waitHello(t *testing.T) ([]byte, tunnel.Hello) {
 // the rest of the block still shipped.
 func TestHelloSingleImagesFetchAtHandshake(t *testing.T) {
 	// A very long heartbeat interval keeps the ticker from firing during the
-	// window we care about, so the hits we count are hello's alone.
+	// window we care about, so the hits we count are hello's alone. Restore
+	// only AFTER Run has returned (see done/cancel/<-done in cleanup): the
+	// conn.serve goroutine reads heartbeatInterval when it constructs its
+	// ticker, so writing to the global while Run is still alive is a data
+	// race under -race (task #190 anchor #1).
 	origHB := heartbeatInterval
 	heartbeatInterval = 30 * time.Second
-	t.Cleanup(func() { heartbeatInterval = origHB })
 
 	var imagesHits int32
 	wisps := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -136,8 +138,13 @@ func TestHelloSingleImagesFetchAtHandshake(t *testing.T) {
 	a := New(cfg, discardLogger())
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = a.Run(ctx) }()
+	done := make(chan struct{})
+	go func() { _ = a.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		heartbeatInterval = origHB
+	})
 
 	// Capture the hello and verify the isolation block was carried through so
 	// we know the single fetch really sourced everything.
@@ -151,28 +158,52 @@ func TestHelloSingleImagesFetchAtHandshake(t *testing.T) {
 	}
 }
 
-// TestHelloDoesNotDowngradeIsolationOnTransientFailure is the task #178
-// no-downgrade anchor: when the /images probe fails at handshake time, the
-// hello capability must NOT carry the fabricated ["shared"]/"shared" the old
-// two-call path emitted. That fabrication silently downgraded an
-// operator-gated host (kata/gvisor) to the always-available tier on any wisp
-// blip. The honest report is "capability unknown": isolation_levels empty
-// and default_isolation blank, so the manager doesn't route new leases as
-// if the host were configured for shared-only.
-func TestHelloDoesNotDowngradeIsolationOnTransientFailure(t *testing.T) {
+// TestHelloNeverSentWhenCapabilityProbeFails is the task #190 anchor: when
+// the /images probe fails at handshake time, the agent must NOT send a hello
+// with a fabricated (empty) isolation block. wisper-api normalizes an empty
+// isolation_levels at hello to ["shared"] and persists it, silently
+// downgrading an operator-gated host (kata/gvisor) to the always-available
+// tier on any wisp blip. Instead the agent retries the probe with backoff
+// and, on exhaustion, drops the WebSocket and redials, exactly like a failed
+// resync (task #190 anchor #2). Once wisp recovers the next redial produces
+// a hello whose isolation is the real, operator-configured set.
+func TestHelloNeverSentWhenCapabilityProbeFails(t *testing.T) {
+	// Long heartbeat so any post-hello ticker never fires while the test
+	// runs; restore only AFTER Run has returned to avoid the data race the
+	// task #190 anchor #1 covers.
 	origHB := heartbeatInterval
 	heartbeatInterval = 30 * time.Second
-	t.Cleanup(func() { heartbeatInterval = origHB })
 
-	// Split-mock: /contracts returns an empty live-lease set (so resync
-	// passes and hello can be sent), but /images returns 500 (so the single
-	// hello fetch fails and must NOT synthesize a shared isolation block).
+	// Split-mock: /contracts always returns an empty live-lease set (resync
+	// must pass so we exercise the capability-probe branch, not resync). The
+	// /images handler starts broken, then flips healthy after we observe
+	// enough retries so the eventual hello proves the agent never sent a
+	// fabricated one during the outage.
+	var mu sync.Mutex
+	imagesOK := false
+	fullIsolation := `{
+		"images":["ubuntu:24.04"],
+		"default":"ubuntu:24.04",
+		"limits":{"networks":["none"]},
+		"isolation":{"supported":["shared","kata","gvisor"],"default":"kata"},
+		"capacity":{"max_contracts":4,"active_contracts":0,"total_cpus":2,"used_cpus":0,"total_memory_mb":4096,"used_memory_mb":0}
+	}`
+	var imagesHits int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/contracts":
 			_, _ = io.WriteString(w, `{"contracts":[]}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/images":
-			http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+			atomic.AddInt32(&imagesHits, 1)
+			mu.Lock()
+			ok := imagesOK
+			mu.Unlock()
+			if !ok {
+				http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fullIsolation)
 		default:
 			http.Error(w, "unexpected", http.StatusBadRequest)
 		}
@@ -186,25 +217,47 @@ func TestHelloDoesNotDowngradeIsolationOnTransientFailure(t *testing.T) {
 	a := New(cfg, discardLogger())
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = a.Run(ctx) }()
+	done := make(chan struct{})
+	go func() { _ = a.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		heartbeatInterval = origHB
+	})
 
-	raw, hello := mgr.waitHello(t)
-	if len(hello.Capability.IsolationLevels) != 0 {
-		t.Fatalf("hello isolation_levels on wisp-down must be empty (capability unknown), got %+v\n raw: %s",
-			hello.Capability.IsolationLevels, raw)
+	// Wait for the bounded retry loop to exhaust at least once (5 attempts
+	// per connection), which guarantees a hello had every opportunity to
+	// escape upstream during the outage. No hello frame must have arrived.
+	deadline := time.After(5 * time.Second)
+	for atomic.LoadInt32(&imagesHits) < int32(capabilityMaxAttempts) {
+		select {
+		case raw := <-mgr.rawHellos:
+			t.Fatalf("agent sent a hello while wisp was down (must retry+redial instead)\n raw: %s", raw)
+		case <-deadline:
+			t.Fatalf("wisp-down: only %d /images retries observed, want at least %d",
+				atomic.LoadInt32(&imagesHits), capabilityMaxAttempts)
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	if hello.Capability.DefaultIsolation != "" {
-		t.Fatalf("hello default_isolation on wisp-down must be empty (capability unknown), got %q\n raw: %s",
-			hello.Capability.DefaultIsolation, raw)
-	}
-	// The exact regression: the old two-call path emitted a fabricated
-	// ["shared"] on this branch. Guard the wire text so a future refactor
-	// can't quietly reintroduce it.
-	if strings.Contains(string(raw), `"isolation_levels":["shared"]`) {
-		t.Fatalf("hello wire fabricated ["+"shared"+"] on wisp-down (downgrade regression)\n raw: %s", raw)
-	}
-	if strings.Contains(string(raw), `"default_isolation":"shared"`) {
-		t.Fatalf("hello wire fabricated default_isolation=shared on wisp-down (downgrade regression)\n raw: %s", raw)
+
+	// Flip wisp back to healthy: the reconnect loop will redial and the next
+	// hello must carry the real operator-gated isolation tiers, never the
+	// fabricated ["shared"] the old fallback shipped.
+	mu.Lock()
+	imagesOK = true
+	mu.Unlock()
+
+	select {
+	case raw := <-mgr.rawHellos:
+		var hello tunnel.Hello
+		if err := json.Unmarshal(raw, &hello); err != nil {
+			t.Fatalf("decode recovered hello: %v", err)
+		}
+		if len(hello.Capability.IsolationLevels) != 3 || hello.Capability.DefaultIsolation != "kata" {
+			t.Fatalf("recovered hello isolation = %+v / %q, want the operator-gated tiers (never a fabricated fallback)\n raw: %s",
+				hello.Capability.IsolationLevels, hello.Capability.DefaultIsolation, raw)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("agent never sent hello after wisp recovered; the reconnect loop must eventually redial")
 	}
 }
