@@ -71,11 +71,14 @@ type CreateContractRequest struct {
 }
 
 // CreateContractResponse is the 201 body from POST /contracts. Token is the
-// per-contract token used for subsequent exec/delete calls.
+// per-contract token used for subsequent exec/delete calls. ExpiresAt is the
+// wall-clock TTL deadline (Unix seconds); it is 0 when wisp omits the field,
+// in which case the bridge falls back to now+ttl_seconds.
 type CreateContractResponse struct {
 	ContractID string `json:"contract_id"`
 	Token      string `json:"token"`
 	Status     string `json:"status"`
+	ExpiresAt  int64  `json:"expires_at,omitempty"`
 }
 
 // ExecResponse is the body from POST /contracts/{id}/exec.

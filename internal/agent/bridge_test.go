@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -83,13 +84,14 @@ func (s *captureSender) waitFor(t *testing.T, n int) []any {
 type fakeWisp struct {
 	mu sync.Mutex
 
-	createStatus int // response status for POST /contracts (default 201)
-	execStdout   string
-	execStderr   string
-	execExit     int
-	getStatus    string // status body for GET /contracts/{id}
-	getTTL       *int   // ttl_seconds_remaining for GET; nil omits the field entirely
-	getNotFound  bool   // GET returns 404 when true
+	createStatus    int // response status for POST /contracts (default 201)
+	createExpiresAt int64 // when >0, included in the create response body as expires_at
+	execStdout      string
+	execStderr      string
+	execExit        int
+	getStatus       string // status body for GET /contracts/{id}
+	getTTL          *int   // ttl_seconds_remaining for GET; nil omits the field entirely
+	getNotFound     bool   // GET returns 404 when true
 	// listContracts is the response body for GET /contracts (used by Resync).
 	// nil → empty {"contracts":[]}; a fixed slice replays it verbatim. Bump
 	// listErrStatus (>0) to force an HTTP error instead.
@@ -128,7 +130,12 @@ func (f *fakeWisp) handler() http.HandlerFunc {
 				return
 			}
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"contract_id":"c1","token":"ct1","status":"ready"}`))
+			body := `{"contract_id":"c1","token":"ct1","status":"ready"`
+			if f.createExpiresAt > 0 {
+				body += fmt.Sprintf(`,"expires_at":%d`, f.createExpiresAt)
+			}
+			body += `}`
+			_, _ = w.Write([]byte(body))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/exec"):
 			f.execAuth = r.Header.Get("Authorization")
 			b, _ := io.ReadAll(r.Body)
@@ -669,9 +676,10 @@ func TestBridgeResyncPropagatesError(t *testing.T) {
 }
 
 func TestBridgeTTLExpiry(t *testing.T) {
-	// wisp reports the contract gone (404). The agent cannot tell a
-	// TTL-triggered cleanup from an out-of-band delete apart, so the surfaced
-	// reason is "lost" (mapped to container_lost upstream), not "expired".
+	// wisp reports the contract gone (404) and no expires_at is known for the
+	// lease (create without a TTL, no expires_at in the response). Reason falls
+	// back to "lost" because the agent has no timing evidence to call it
+	// expired.
 	fw := &fakeWisp{getNotFound: true}
 	b, srv := newTestBridge(t, fw)
 	defer srv.Close()
@@ -694,10 +702,100 @@ func TestBridgeTTLExpiry(t *testing.T) {
 		t.Fatalf("frame[2] = %T, want LeaseEnded", frames[2])
 	}
 	if ended.LeaseID != "l1" || ended.Reason != "lost" {
-		t.Fatalf("lease.ended = %+v, want reason \"lost\" for 404 (container may have been deleted out-of-band)", ended)
+		t.Fatalf("lease.ended = %+v, want reason \"lost\" when no expires_at is known", ended)
 	}
 	if leases := b.Leases(); len(leases) != 0 {
 		t.Fatalf("gone lease should be dropped: %+v", leases)
+	}
+}
+
+// TestBridgeTTLExpiry404AfterExpiresAt is the primary anchor for task #192:
+// wisp deletes a terminal contract on the reaper tick (~1s after TTL) and the
+// agent polls every 30s, so a genuine TTL expiry is almost always observed as
+// a 404. When the 404 lands at or after the stored expires_at (minus the poll
+// interval + slack), the surfaced reason MUST be "expired", not "lost": a 90s
+// TTL lease must not be recorded as container_lost upstream.
+func TestBridgeTTLExpiry404AfterExpiresAt(t *testing.T) {
+	origNow := leaseNow
+	t.Cleanup(func() { leaseNow = origNow })
+
+	frozen := time.Unix(1_000_000, 0)
+	leaseNow = func() time.Time { return frozen }
+
+	// Create the lease at frozen with a 90s TTL; the fake create response
+	// carries the matching expires_at wisp would return.
+	fw := &fakeWisp{
+		getNotFound:     true,
+		createExpiresAt: frozen.Add(90 * time.Second).Unix(),
+	}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope:   tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1},
+		LeaseID:    "l1",
+		TTLSeconds: 90,
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
+	// Advance the clock past the TTL deadline: a 404 on the very next tick is
+	// the honest TTL-expiry signal (the reaper deleted right at TTL).
+	leaseNow = func() time.Time { return frozen.Add(95 * time.Second) }
+
+	b.SetSender(sender)
+	b.checkExpiredLeases(context.Background())
+
+	frames := sender.waitFor(t, 3)
+	ended, ok := frames[2].(tunnel.LeaseEnded)
+	if !ok {
+		t.Fatalf("frame[2] = %T, want LeaseEnded", frames[2])
+	}
+	if ended.LeaseID != "l1" || ended.Reason != "expired" {
+		t.Fatalf("lease.ended = %+v, want reason \"expired\" for a 404 at/past expires_at (TTL-triggered reaper delete)", ended)
+	}
+}
+
+// TestBridgeTTLExpiry404BeforeExpiresAt is the counter-anchor for task #192:
+// a 404 that lands well before the stored expires_at means the container died
+// out-of-band, so the surfaced reason MUST be "lost" (mapped to
+// container_lost upstream) rather than a false "expired".
+func TestBridgeTTLExpiry404BeforeExpiresAt(t *testing.T) {
+	origNow := leaseNow
+	t.Cleanup(func() { leaseNow = origNow })
+
+	frozen := time.Unix(1_000_000, 0)
+	leaseNow = func() time.Time { return frozen }
+
+	// A 1h TTL; the 404 lands almost immediately after create, far short of
+	// the deadline → out-of-band death.
+	fw := &fakeWisp{
+		getNotFound:     true,
+		createExpiresAt: frozen.Add(1 * time.Hour).Unix(),
+	}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	sender := newCaptureSender()
+	env, raw := mustRaw(t, tunnel.LeaseCreate{
+		Envelope:   tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1},
+		LeaseID:    "l1",
+		TTLSeconds: 3600,
+	})
+	b.HandleControl(sender, env, raw)
+	sender.waitFor(t, 2)
+
+	b.SetSender(sender)
+	b.checkExpiredLeases(context.Background())
+
+	frames := sender.waitFor(t, 3)
+	ended, ok := frames[2].(tunnel.LeaseEnded)
+	if !ok {
+		t.Fatalf("frame[2] = %T, want LeaseEnded", frames[2])
+	}
+	if ended.LeaseID != "l1" || ended.Reason != "lost" {
+		t.Fatalf("lease.ended = %+v, want reason \"lost\" for a 404 well before expires_at (out-of-band death)", ended)
 	}
 }
 
@@ -962,5 +1060,79 @@ func TestBridgeLeaseStatusRefreshedByPoller(t *testing.T) {
 	leases = b.Leases()
 	if len(leases) != 1 || leases[0].Status != "running" {
 		t.Fatalf("post-poll leases = %+v, want status refreshed to \"running\"", leases)
+	}
+}
+
+// TestBridgeResyncPopulatesExpiresAt is a task #192 anchor: leases re-adopted
+// from wisp on connect must carry the expires_at wisp reports, so a poll that
+// later sees the contract gone (404) can distinguish a TTL-triggered expiry
+// from an out-of-band death. Otherwise a fresh agent process would end every
+// re-adopted lease as container_lost.
+func TestBridgeResyncPopulatesExpiresAt(t *testing.T) {
+	expires := time.Unix(2_000_000, 0)
+	fw := &fakeWisp{listContracts: []wisp.Contract{{
+		ID: "c-alpha", ExternalID: "lease-alpha", Token: "tok-alpha",
+		Status: "ready", ExpiresAt: expires.Unix(),
+	}}}
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	if err := b.Resync(context.Background()); err != nil {
+		t.Fatalf("Resync: %v", err)
+	}
+
+	b.mu.Lock()
+	got := b.leases["lease-alpha"]
+	b.mu.Unlock()
+	if got == nil {
+		t.Fatalf("resynced lease not found")
+	}
+	if !got.expiresAt.Equal(expires) {
+		t.Fatalf("resynced expiresAt = %v, want %v (must be sourced from wisp expires_at)", got.expiresAt, expires)
+	}
+}
+
+// TestBridgeResyncPreservesEndedReason is a task #192 anchor: an ended-pending
+// lease.ended that could not be delivered before a resync (e.g. tunnel
+// dropped between poll and flush) must survive the resync with its reason
+// intact: the durable queue is the whole point of the retain-and-flush
+// pattern.
+func TestBridgeResyncPreservesEndedReason(t *testing.T) {
+	fw := &fakeWisp{} // empty list: wisp holds no non-terminal contracts.
+	b, srv := newTestBridge(t, fw)
+	defer srv.Close()
+
+	// Seed an ended-pending lease directly: the bridge owes upstream a
+	// lease.ended{reason:"expired"} that has not yet been delivered.
+	b.mu.Lock()
+	b.leases["ghost-lease"] = &leaseState{
+		contractID:    "ghost",
+		contractToken: "ghost-tok",
+		status:        "expired",
+		endedReason:   "expired",
+	}
+	b.mu.Unlock()
+
+	if err := b.Resync(context.Background()); err != nil {
+		t.Fatalf("Resync: %v", err)
+	}
+
+	b.mu.Lock()
+	ls, ok := b.leases["ghost-lease"]
+	b.mu.Unlock()
+	if !ok || ls.endedReason != "expired" {
+		t.Fatalf("ended-pending lease dropped or reason lost across resync: present=%v ls=%+v", ok, ls)
+	}
+
+	// Now wire a sender: the flush must still surface the original reason.
+	sender := newCaptureSender()
+	b.SetSender(sender)
+	frames := sender.waitFor(t, 1)
+	ended, ok := frames[0].(tunnel.LeaseEnded)
+	if !ok {
+		t.Fatalf("frame[0] = %T, want LeaseEnded", frames[0])
+	}
+	if ended.LeaseID != "ghost-lease" || ended.Reason != "expired" {
+		t.Fatalf("post-resync flush = %+v, want ghost-lease/\"expired\"", ended)
 	}
 }

@@ -18,18 +18,35 @@ import (
 const (
 	// leasePollInterval is how often the bridge polls wisp for TTL expiry.
 	leasePollInterval = 30 * time.Second
+	// expiredReasonSlack is the wall-clock tolerance added to the poll interval
+	// when deciding "expired" vs "lost" for a lease wisp reports gone (404) or
+	// terminal without an explicit expired status. It covers the reaper deleting
+	// a contract right at TTL between the last poll and the current one, so a
+	// genuine TTL-triggered disappearance whose 404 lands seconds after the
+	// deadline still surfaces as "expired", not "lost".
+	expiredReasonSlack = 5 * time.Second
 )
+
+// leaseNow is the wall clock the bridge reads for TTL-expiry decisions. It is
+// a package-level var so tests can substitute a deterministic time source.
+var leaseNow = time.Now
 
 // leaseState is the bridge's record of one live lease → wisp contract mapping.
 // endedReason is non-empty when the lease has ended locally but the upstream
 // lease.ended frame has not yet been delivered (tunnel down at the poll tick):
 // the entry is retained so a later flush can deliver it, and is excluded from
-// the heartbeat's live-lease list.
+// the heartbeat's live-lease list. expiresAt is the wall-clock TTL deadline
+// (zero when unknown) used to decide "expired" vs "lost" when a poll returns
+// 404 or a non-explicit terminal status: wisp deletes a terminal contract on
+// the reaper tick (~1s after TTL) and the agent polls every 30s, so status
+// "expired" is almost never observed on the wire, and a 404 whose timing
+// lands at/past the deadline is the honest "expired" signal.
 type leaseState struct {
 	contractID    string
 	contractToken string
 	status        string
 	endedReason   string
+	expiresAt     time.Time
 }
 
 // leaseReporter is the optional interface a FrameHandler implements to supply the
@@ -234,12 +251,26 @@ func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {
 		contractID:    resp.ContractID,
 		contractToken: resp.Token,
 		status:        resp.Status,
+		expiresAt:     leaseExpiresAt(resp.ExpiresAt, msg.TTLSeconds),
 	}
 	b.mu.Unlock()
 
 	// wisp provisions synchronously, so the lease is immediately runnable.
 	b.send(sender, tunnel.NewLeaseAccepted(msg.Rid, msg.LeaseID, resp.ContractID, resp.Status))
 	b.send(sender, tunnel.NewLeaseReady(msg.LeaseID))
+}
+
+// leaseExpiresAt returns the wall-clock TTL deadline for a new lease. It
+// prefers wisp's reported expires_at (Unix seconds); when wisp omits it, it
+// falls back to now + ttl_seconds. Both zero → zero-value time (unknown).
+func leaseExpiresAt(wispExpiresAt int64, ttlSeconds int) time.Time {
+	if wispExpiresAt > 0 {
+		return time.Unix(wispExpiresAt, 0)
+	}
+	if ttlSeconds > 0 {
+		return leaseNow().Add(time.Duration(ttlSeconds) * time.Second)
+	}
+	return time.Time{}
 }
 
 func (b *Bridge) handleExecRun(sender FrameSender, msg tunnel.ExecRun) {
@@ -348,6 +379,7 @@ func (b *Bridge) Resync(ctx context.Context) error {
 			contractID:    c.ID,
 			contractToken: c.Token,
 			status:        c.Status,
+			expiresAt:     leaseExpiresAt(c.ExpiresAt, 0),
 		}
 	}
 
@@ -390,10 +422,13 @@ func (b *Bridge) Poll(ctx context.Context) {
 //     terminal status / no TTL remaining — the entry is retained so the
 //     lease.ended frame can be delivered later (on this tick if the tunnel is
 //     up, or on the next SetSender if not). The reason surfaced upstream is
-//     "expired" only when the contract actually expired / hit TTL 0; a 404 or
-//     any other terminal status becomes "lost" (which upstream maps to
-//     container_lost) since the agent cannot tell an out-of-band delete or a
-//     failed container apart from a graceful expiry;
+//     decided from the STORED expires_at, not from what wisp momentarily
+//     replies: wisp deletes a terminal contract on the reaper tick (~1s after
+//     TTL) and the poll runs every 30s, so status "expired" is almost never
+//     observed on the wire. The honest signal is a 404 whose timing lands
+//     at/past the deadline (surfaced as "expired"), whereas a 404 well before
+//     the deadline is an out-of-band death (surfaced as "lost", mapped to
+//     container_lost upstream);
 //   - refreshes a live lease's cached status with what wisp reports, so
 //     Leases() (and thus host.heartbeat) does not lie with the create-time
 //     value forever;
@@ -403,43 +438,72 @@ func (b *Bridge) Poll(ctx context.Context) {
 // lease that transitions to ended while the tunnel is up is reported in the
 // same tick it was detected.
 func (b *Bridge) checkExpiredLeases(ctx context.Context) {
+	type pollTarget struct {
+		contractID string
+		expiresAt  time.Time
+	}
 	b.mu.Lock()
-	contractByLease := make(map[string]string, len(b.leases))
+	targets := make(map[string]pollTarget, len(b.leases))
 	for id, ls := range b.leases {
 		if ls.endedReason != "" {
 			// Already ended-pending: skip the GET (a 404 is expected and would
 			// only re-set the same reason); the flush at the end retries delivery.
 			continue
 		}
-		contractByLease[id] = ls.contractID
+		targets[id] = pollTarget{contractID: ls.contractID, expiresAt: ls.expiresAt}
 	}
 	b.mu.Unlock()
 
-	for leaseID, contractID := range contractByLease {
+	for leaseID, target := range targets {
 		callCtx, cancel := context.WithTimeout(ctx, b.getTimeout)
-		resp, err := b.wisp.GetContract(callCtx, contractID)
+		resp, err := b.wisp.GetContract(callCtx, target.contractID)
 		cancel()
 
 		var apiErr *wisp.APIError
 		switch {
 		case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound:
-			// 404 could be a TTL-triggered cleanup OR an out-of-band delete;
-			// the agent cannot tell them apart, so report "lost" (mapped
-			// upstream to container_lost) rather than falsely claim TTL expiry.
-			b.markEnded(leaseID, "lost")
+			b.markEnded(leaseID, b.reasonForGone(target.expiresAt))
 		case err != nil:
 			// Transient failure: leave the lease in place and retry next tick.
 			continue
 		default:
-			if reason, ended := contractEndedReason(resp); ended {
-				b.markEnded(leaseID, reason)
-			} else {
+			reason, ended := contractEndedReason(resp)
+			switch {
+			case !ended:
 				b.refreshStatus(leaseID, resp.Status)
+			case reason == "expired":
+				b.markEnded(leaseID, "expired")
+			default:
+				// Non-explicit-expired terminal ("failed", "released", "dead",
+				// "ended", "gone", "stopped"): apply the same TTL-timing check
+				// the 404 branch uses.
+				b.markEnded(leaseID, b.reasonForGone(target.expiresAt))
 			}
 		}
 	}
 
 	b.flushPendingEnded(b.activeSender())
+}
+
+// reasonForGone decides "expired" vs "lost" for a lease wisp reports gone
+// (404) or in a non-explicit terminal status. It uses the stored expires_at:
+// when the current time is within one poll interval + a small slack of the
+// deadline (or past it), the disappearance is treated as a TTL-triggered
+// expiry; otherwise it is an out-of-band death (mapped to container_lost
+// upstream). A zero expires_at (unknown) always falls to "lost".
+func (b *Bridge) reasonForGone(expiresAt time.Time) string {
+	if expiresAt.IsZero() {
+		return "lost"
+	}
+	interval := b.pollInterval
+	if interval <= 0 {
+		interval = leasePollInterval
+	}
+	slack := interval + expiredReasonSlack
+	if !leaseNow().Before(expiresAt.Add(-slack)) {
+		return "expired"
+	}
+	return "lost"
 }
 
 // markEnded flips a live lease to ended-pending with the given reason, leaving
@@ -492,6 +556,7 @@ func (b *Bridge) flushPendingEnded(sender FrameSender) {
 			b.logger.Warn("deliver ended lease failed; will retry", "leaseId", id, "error", err)
 			continue
 		}
+		b.logger.Info("sent lease.ended", "leaseId", id, "reason", reason)
 		b.mu.Lock()
 		if ls, ok := b.leases[id]; ok && ls.endedReason == reason {
 			delete(b.leases, id)
