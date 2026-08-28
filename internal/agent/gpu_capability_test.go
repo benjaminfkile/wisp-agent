@@ -33,7 +33,7 @@ func TestBuildImageCapabilityGpu(t *testing.T) {
 	defer srv.Close()
 
 	a := New(config.Config{WispURL: srv.URL}, discardLogger())
-	cap := a.buildImageCapability(context.Background())
+	cap := a.buildCapability(context.Background())
 
 	if cap.Gpu == nil {
 		t.Fatal("gpu block missing from capability")
@@ -74,7 +74,7 @@ func TestBuildImageCapabilityGpuFallback(t *testing.T) {
 	srv.Close()
 
 	a := New(config.Config{WispURL: url}, discardLogger())
-	cap := a.buildImageCapability(context.Background())
+	cap := a.buildCapability(context.Background())
 
 	if cap.Gpu != nil {
 		t.Fatalf("fallback should not report a gpu block, got %+v", cap.Gpu)

@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +13,6 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/benjaminfkile/wisp-agent/internal/tunnel"
-	"github.com/benjaminfkile/wisp-agent/internal/wisp"
 )
 
 // wsURL rewrites an http(s) httptest URL to its ws(s) equivalent.
@@ -253,52 +251,10 @@ func TestAgentBacksOffOnSupersede(t *testing.T) {
 	}
 }
 
-// stubCaps is a capabilityFetcher whose GetCapabilities returns a fixed response
-// or error, letting the capability-report assembly be tested without a broker.
-type stubCaps struct {
-	resp wisp.CapabilitiesResponse
-	err  error
-}
-
-func (s stubCaps) GetCapabilities(context.Context) (wisp.CapabilitiesResponse, error) {
-	return s.resp, s.err
-}
-
-// TestIsolationCapabilityReported verifies the isolation report is assembled
-// from the wisp capabilities read.
-func TestIsolationCapabilityReported(t *testing.T) {
-	a := New(testConfig(), discardLogger())
-	a.caps = stubCaps{resp: wisp.CapabilitiesResponse{
-		IsolationLevels:  []string{"shared", "vm"},
-		DefaultIsolation: "vm",
-	}}
-
-	levels, def := a.isolationCapability(context.Background())
-	if len(levels) != 2 || levels[0] != "shared" || levels[1] != "vm" {
-		t.Fatalf("isolation levels = %+v", levels)
-	}
-	if def != "vm" {
-		t.Fatalf("default isolation = %q, want vm", def)
-	}
-}
-
-// TestIsolationCapabilityFallback verifies a failed capability read falls back to
-// the conservative ["shared"]/"shared".
-func TestIsolationCapabilityFallback(t *testing.T) {
-	a := New(testConfig(), discardLogger())
-	a.caps = stubCaps{err: errors.New("boom")}
-
-	levels, def := a.isolationCapability(context.Background())
-	if len(levels) != 1 || levels[0] != "shared" {
-		t.Fatalf("fallback isolation levels = %+v, want [shared]", levels)
-	}
-	if def != "shared" {
-		t.Fatalf("fallback default isolation = %q, want shared", def)
-	}
-}
-
 // TestBuildCapabilityIncludesIsolation verifies the hello capability carries the
-// isolation report alongside the image/limits block.
+// isolation report alongside the image/limits block, sourced from the SAME
+// GET /images response (task #178: single fetch, no separate capabilities
+// call that could fail independently and downgrade the tier).
 func TestBuildCapabilityIncludesIsolation(t *testing.T) {
 	wisps := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/images" {
@@ -306,17 +262,18 @@ func TestBuildCapabilityIncludesIsolation(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"images":["ubuntu:24.04"],"default":"ubuntu:24.04","limits":{"networks":["none"]}}`))
+		_, _ = w.Write([]byte(`{
+			"images":["ubuntu:24.04"],
+			"default":"ubuntu:24.04",
+			"limits":{"networks":["none"]},
+			"isolation":{"supported":["shared","vm"],"default":"shared"}
+		}`))
 	}))
 	defer wisps.Close()
 
 	cfg := testConfig()
 	cfg.WispURL = wisps.URL
 	a := New(cfg, discardLogger())
-	a.caps = stubCaps{resp: wisp.CapabilitiesResponse{
-		IsolationLevels:  []string{"shared", "vm"},
-		DefaultIsolation: "shared",
-	}}
 
 	cap := a.buildCapability(context.Background())
 	if len(cap.Images) != 1 {
@@ -401,7 +358,11 @@ func TestBuildCapabilityOSAbsent(t *testing.T) {
 }
 
 // TestBuildCapabilityFallback verifies a minimal, non-null capability when wisp
-// is unreachable.
+// is unreachable AND that a failed probe never fabricates isolation levels
+// (task #178). Reporting ["shared"] on a bare transport failure would
+// silently downgrade an operator-gated host to the always-available tier;
+// leaving IsolationLevels empty tells the manager "capability unknown"
+// instead.
 func TestBuildCapabilityFallback(t *testing.T) {
 	cfg := testConfig()
 	cfg.WispURL = "http://127.0.0.1:1" // nothing listening
@@ -413,5 +374,11 @@ func TestBuildCapabilityFallback(t *testing.T) {
 	}
 	if len(cap.Images) != 0 {
 		t.Fatalf("fallback images should be empty: %+v", cap.Images)
+	}
+	if len(cap.IsolationLevels) != 0 {
+		t.Fatalf("fallback isolation_levels must be empty (capability unknown), got %+v", cap.IsolationLevels)
+	}
+	if cap.DefaultIsolation != "" {
+		t.Fatalf("fallback default_isolation must be empty (capability unknown), got %q", cap.DefaultIsolation)
 	}
 }

@@ -55,20 +55,12 @@ const (
 // wispImagesTimeout bounds the local wisp GET /images capability probe.
 const wispImagesTimeout = 5 * time.Second
 
-// capabilityFetcher reads the host wisp's isolation capabilities. *wisp.Client
-// satisfies it; tests stub it to exercise the report assembly and fallback.
-type capabilityFetcher interface {
-	GetCapabilities(ctx context.Context) (wisp.CapabilitiesResponse, error)
-}
-
 // Agent bridges one Wisper tunnel to a local wisp instance.
 type Agent struct {
 	cfg     config.Config
 	logger  *slog.Logger
 	handler FrameHandler
 	http    *http.Client
-	// caps reads the host's isolation capabilities for the hello report.
-	caps capabilityFetcher
 
 	// onSession, if set, is invoked with each accepted hello.ack. Used by tests
 	// to observe successful handshakes without exporting connection state.
@@ -118,9 +110,8 @@ func New(cfg config.Config, logger *slog.Logger, opts ...Option) *Agent {
 		http:   &http.Client{Timeout: wispImagesTimeout},
 	}
 	// The wisp client (untimed: wisp calls govern their own timeouts via per-call
-	// contexts) both bridges frames and sources the host capability report.
+	// contexts) bridges frames to the local wisp broker.
 	wispClient := wisp.NewClient(cfg.WispURL, cfg.WispToken, &http.Client{})
-	a.caps = wispClient
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -342,88 +333,26 @@ func (a *Agent) capacity(cap tunnel.Capability) tunnel.Capacity {
 	return tunnel.Capacity{MaxLeases: maxLeases, MaxStreams: defaultMaxStreams}
 }
 
-// buildCapability derives the hello capability from the local wisp broker: the
-// images/limits block comes from GET /images and the isolation block from the
-// capabilities endpoint. Each source degrades independently to a safe default so
-// the handshake still proceeds when wisp is partially unreachable.
+// buildCapability derives the hello capability from the local wisp broker with
+// the SAME single GET /images fetch the heartbeat uses (task #178): images,
+// limits, gpu, capacity, and isolation all come from one response, so a
+// transient failure on a second call can never downgrade an operator-gated
+// host's advertised isolation tier (kata/gvisor) to a fabricated ["shared"]
+// at handshake time. On any wisp failure the returned capability is minimal
+// and, critically, carries NO fabricated isolation: IsolationLevels is empty
+// and DefaultIsolation is "" so the manager reads "capability unknown"
+// instead of the false-positive shared tier the two-call path used to send.
+// The hello wire shape requires a non-null capability block, so the field is
+// still present with empty images/limits/isolation on the failure path.
 func (a *Agent) buildCapability(ctx context.Context) tunnel.Capability {
-	cap := a.buildImageCapability(ctx)
-	cap.IsolationLevels, cap.DefaultIsolation = a.isolationCapability(ctx)
-	return cap
-}
-
-// isolationCapability reports the host wisp's supported isolation levels and
-// default. If the capability read fails (or returns nothing usable) it falls
-// back to the conservative ["shared"]/"shared" and logs a warning, so the host
-// still advertises the always-available level.
-func (a *Agent) isolationCapability(ctx context.Context) (levels []string, def string) {
-	cctx, cancel := context.WithTimeout(ctx, wispImagesTimeout)
-	defer cancel()
-
-	resp, err := a.caps.GetCapabilities(cctx)
-	if err != nil {
-		a.logger.Warn("wisp capabilities read failed; defaulting isolation to shared", "error", err)
-		return []string{"shared"}, "shared"
-	}
-	if len(resp.IsolationLevels) == 0 {
-		a.logger.Warn("wisp capabilities reported no isolation levels; defaulting to shared")
-		return []string{"shared"}, "shared"
-	}
-	def = resp.DefaultIsolation
-	if def == "" {
-		def = "shared"
-	}
-	return resp.IsolationLevels, def
-}
-
-// buildImageCapability derives the image/limits half of the hello capability
-// from the local wisp broker's GET /images (unauthenticated). If wisp is
-// unreachable it logs a warning and returns a minimal, non-null capability so
-// the handshake still proceeds.
-func (a *Agent) buildImageCapability(ctx context.Context) tunnel.Capability {
-	if cap, ok := a.tryBuildImageCapability(ctx); ok {
+	if cap, ok := a.tryBuildCapability(ctx); ok {
 		return cap
 	}
 	return tunnel.Capability{
-		Images: []string{},
-		Limits: tunnel.CapabilityLimits{Networks: []string{}},
+		Images:          []string{},
+		Limits:          tunnel.CapabilityLimits{Networks: []string{}},
+		IsolationLevels: []string{},
 	}
-}
-
-// tryBuildImageCapability is buildImageCapability's honest variant: on any wisp
-// failure (build/transport/non-200/decode) it returns (_, false) instead of a
-// fabricated minimal block, so a caller that would rather omit the whole field
-// (e.g. host.heartbeat, per docs/TUNNEL.md and the resync task) can distinguish
-// "wisp said nothing" from "wisp said we have zero of everything".
-func (a *Agent) tryBuildImageCapability(ctx context.Context) (tunnel.Capability, bool) {
-	url := strings.TrimRight(a.cfg.WispURL, "/") + "/images"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		a.logger.Warn("wisp /images: build request failed", "error", err)
-		return tunnel.Capability{}, false
-	}
-	resp, err := a.http.Do(req)
-	if err != nil {
-		a.logger.Warn("wisp /images unreachable", "error", err)
-		return tunnel.Capability{}, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		a.logger.Warn("wisp /images non-200", "status", resp.StatusCode)
-		return tunnel.Capability{}, false
-	}
-	var cap tunnel.Capability
-	if err := json.NewDecoder(resp.Body).Decode(&cap); err != nil {
-		a.logger.Warn("wisp /images decode failed", "error", err)
-		return tunnel.Capability{}, false
-	}
-	if cap.Images == nil {
-		cap.Images = []string{}
-	}
-	if cap.Limits.Networks == nil {
-		cap.Limits.Networks = []string{}
-	}
-	return cap, true
 }
 
 // buildHeartbeatCapability derives the capability block carried in each
@@ -444,7 +373,7 @@ func (a *Agent) tryBuildImageCapability(ctx context.Context) (tunnel.Capability,
 // tick reports healthy again — no reconnect required. The single 5s-timeout
 // call keeps total added latency per tick well under the ping interval.
 func (a *Agent) buildHeartbeatCapability(ctx context.Context) (*tunnel.Capability, string) {
-	cap, ok := a.tryBuildHeartbeatCapability(ctx)
+	cap, ok := a.tryBuildCapability(ctx)
 	if !ok {
 		a.logger.Warn("local wisp unreachable at heartbeat; reporting host as degraded upstream")
 		return nil, "degraded"
@@ -452,15 +381,17 @@ func (a *Agent) buildHeartbeatCapability(ctx context.Context) (*tunnel.Capabilit
 	return &cap, ""
 }
 
-// tryBuildHeartbeatCapability performs the single per-tick GET /images and
-// decodes both the top-level capability fields (images/limits/capacity/gpu)
-// and the nested isolation block from the same response body. On any failure
+// tryBuildCapability performs the single GET /images fetch shared by hello
+// (task #178) and every heartbeat tick (task #64), decoding both the
+// top-level capability fields (images/limits/capacity/gpu) and the nested
+// isolation block from the same response body. On any failure
 // (build/transport/non-200/decode) it returns (_, false) so the caller can
-// omit the whole capability field. When wisp responds but reports no
-// isolation levels the safe ["shared"]/"shared" is substituted — that is not
+// decide whether to omit the capability entirely (heartbeat) or ship a
+// minimal, isolation-empty block (hello). When wisp responds but reports no
+// isolation levels the safe ["shared"]/"shared" is substituted; that is not
 // a transient failure but a real (if odd) wisp reply, and shared is the
 // always-available level.
-func (a *Agent) tryBuildHeartbeatCapability(ctx context.Context) (tunnel.Capability, bool) {
+func (a *Agent) tryBuildCapability(ctx context.Context) (tunnel.Capability, bool) {
 	url := strings.TrimRight(a.cfg.WispURL, "/") + "/images"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
