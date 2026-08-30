@@ -272,35 +272,41 @@ func (b *Bridge) handleShellResize(msg tunnel.ShellResize) {
 		"sid", msg.Sid, "cols", msg.Cols, "rows", msg.Rows)
 }
 
-// handleStreamCredit replenishes a stream's send window. A sid is either a shell
-// or a streaming-exec stream (Wisper allocates them from one space).
+// handleStreamCredit replenishes a stream's send window. A sid is a shell, a
+// streaming-exec, or a file.read stream (Wisper allocates them from one space).
 func (b *Bridge) handleStreamCredit(msg tunnel.StreamCredit) {
 	b.mu.Lock()
 	sh := b.shells[msg.Sid]
 	ex := b.execs[msg.Sid]
+	fl := b.files[msg.Sid]
 	b.mu.Unlock()
 	switch {
 	case sh != nil:
 		sh.addCredit(msg.Bytes)
 	case ex != nil:
 		ex.addCredit(msg.Bytes)
+	case fl != nil:
+		fl.addCredit(msg.Bytes)
 	default:
 		b.logger.Debug("stream.credit for unknown sid", "sid", msg.Sid)
 	}
 }
 
 // handleStreamClose tears a stream down at Wisper's request. It resolves the sid
-// against both the shell and streaming-exec maps.
+// against the shell, streaming-exec, and file.read maps.
 func (b *Bridge) handleStreamClose(sid uint32) {
 	b.mu.Lock()
 	sh := b.shells[sid]
 	ex := b.execs[sid]
+	fl := b.files[sid]
 	b.mu.Unlock()
 	switch {
 	case sh != nil:
 		sh.closeWithReason("closed")
 	case ex != nil:
 		ex.closeByPeer()
+	case fl != nil:
+		fl.closeByPeer()
 	default:
 		b.logger.Debug("stream.close for unknown sid", "sid", sid)
 	}

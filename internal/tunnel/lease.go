@@ -17,6 +17,19 @@ type LeaseResources struct {
 	Gpus int `json:"gpus"`
 }
 
+// LeaseFile is one entry in a lease.create files array: a single file wisp
+// must write into the container after start and before userdata runs so the
+// userdata script can read it. The path is an absolute unix-style path;
+// content_base64 is the file's bytes, standard base64. The agent forwards
+// each entry verbatim to wisp's POST /contracts and enforces no caps of its
+// own: wisp is the enforcer (at most 16 files, 1 MiB total decoded across
+// all files, path shape, uniqueness) and returns validation_error on
+// violation, which propagates back as a lease.failed frame.
+type LeaseFile struct {
+	Path          string `json:"path"`
+	ContentBase64 string `json:"content_base64"`
+}
+
 // LeaseCreate (Wisper → agent) asks the host to provision a lease, which the
 // bridge maps onto a wisp contract.
 type LeaseCreate struct {
@@ -35,6 +48,13 @@ type LeaseCreate struct {
 	// verbatim to wisp's POST /contracts. The agent never interprets it and
 	// never logs its values. Absent/empty = current behavior.
 	Env map[string]string `json:"env,omitempty"`
+	// Files is an OPTIONAL array of files wisp writes into the container after
+	// start and before userdata runs, so the userdata script can read them.
+	// The agent forwards the array verbatim to wisp's POST /contracts and
+	// applies no caps of its own; wisp is the enforcer (per-file / per-lease
+	// caps, path shape, uniqueness, base64 validation) and rejects on
+	// violation with validation_error. Omitted from the wire when empty.
+	Files []LeaseFile `json:"files,omitempty"`
 }
 
 // ExecRun (Wisper → agent) runs a single synchronous command in a lease. The

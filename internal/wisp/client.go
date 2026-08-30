@@ -48,6 +48,18 @@ type Resources struct {
 	Gpus int `json:"gpus"`
 }
 
+// ContractFile is one entry in a CreateContractRequest.Files array: a file
+// wisp writes into the container after start and before userdata runs, so the
+// userdata script can read it. Path is absolute unix-style; ContentBase64 is
+// the file's bytes (standard base64). The agent forwards each entry verbatim
+// and applies no caps of its own; wisp is the enforcer (at most 16 files, 1
+// MiB total decoded across all files, path shape / uniqueness / base64
+// validation) and rejects on violation with validation_error.
+type ContractFile struct {
+	Path          string `json:"path"`
+	ContentBase64 string `json:"content_base64"`
+}
+
 // CreateContractRequest is the POST /contracts body.
 type CreateContractRequest struct {
 	TTLSeconds int       `json:"ttl_seconds"`
@@ -62,6 +74,10 @@ type CreateContractRequest struct {
 	// Env is an OPTIONAL, opaque environment map forwarded to wisp verbatim.
 	// It is omitted from the request body entirely when empty/nil.
 	Env map[string]string `json:"env,omitempty"`
+	// Files is an OPTIONAL array of files wisp writes into the container after
+	// start and before userdata runs. Forwarded verbatim; wisp is the
+	// enforcer of every cap. Omitted from the request body when empty/nil.
+	Files []ContractFile `json:"files,omitempty"`
 	// ExternalID is an OPTIONAL opaque caller-supplied id (the upstream lease id)
 	// that wisp persists on the container so it can be re-adopted during startup
 	// reconcile and returned in GET /contracts. The agent uses it as the key that

@@ -69,6 +69,8 @@ type Bridge struct {
 	shells map[uint32]*shellStream
 	// execs maps a stream sid to its live streaming-exec stream.
 	execs map[uint32]*execStream
+	// files maps a stream sid to its live file.read stream.
+	files map[uint32]*fileStream
 	// initialWindowBytes is the per-stream send window from the hello.ack (§9);
 	// 0 means "use the default".
 	initialWindowBytes int
@@ -97,6 +99,7 @@ func NewBridge(cfg config.Config, wispClient *wisp.Client, logger *slog.Logger) 
 		leases:        make(map[string]*leaseState),
 		shells:        make(map[uint32]*shellStream),
 		execs:         make(map[uint32]*execStream),
+		files:         make(map[uint32]*fileStream),
 		pollInterval:  leasePollInterval,
 		createTimeout: durationOr(cfg.WispCreateTimeout, config.DefaultWispCreateTimeout),
 		execTimeout:   durationOr(cfg.WispExecTimeout, config.DefaultWispExecTimeout),
@@ -175,6 +178,13 @@ func (b *Bridge) HandleControl(sender FrameSender, env tunnel.Envelope, raw []by
 			return
 		}
 		go b.handleShellOpen(sender, msg)
+	case tunnel.TypeFileRead:
+		var msg tunnel.FileRead
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			b.logger.Warn("drop malformed file.read", "error", err)
+			return
+		}
+		go b.handleFileRead(sender, msg)
 	case tunnel.TypeShellResize:
 		var msg tunnel.ShellResize
 		if err := json.Unmarshal(raw, &msg); err != nil {
@@ -226,6 +236,7 @@ func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {
 		Userdata:  msg.Userdata,
 		Isolation: msg.Isolation,
 		Env:       msg.Env,
+		Files:     leaseFilesToWisp(msg.Files),
 		// Persist the Wisper lease id on the wisp side so a fresh agent process
 		// can rebuild its lease map from GET /contracts after a restart, instead
 		// of falsely reporting an empty live-lease set on the first heartbeat.
@@ -258,6 +269,22 @@ func (b *Bridge) handleLeaseCreate(sender FrameSender, msg tunnel.LeaseCreate) {
 	// wisp provisions synchronously, so the lease is immediately runnable.
 	b.send(sender, tunnel.NewLeaseAccepted(msg.Rid, msg.LeaseID, resp.ContractID, resp.Status))
 	b.send(sender, tunnel.NewLeaseReady(msg.LeaseID))
+}
+
+// leaseFilesToWisp copies the tunnel-shape files array to the wisp-shape one.
+// The two shapes are identical on the wire (same JSON keys), but the types
+// live in different packages so lease.create can stay decoupled from the
+// wisp client type. A nil / empty input returns nil so the wisp request body
+// omits the field.
+func leaseFilesToWisp(files []tunnel.LeaseFile) []wisp.ContractFile {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]wisp.ContractFile, len(files))
+	for i, f := range files {
+		out[i] = wisp.ContractFile{Path: f.Path, ContentBase64: f.ContentBase64}
+	}
+	return out
 }
 
 // leaseExpiresAt returns the wall-clock TTL deadline for a new lease. It

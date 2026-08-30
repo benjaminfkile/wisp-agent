@@ -403,6 +403,56 @@ func TestListContractsUsesAppToken(t *testing.T) {
 	}
 }
 
+// TestCreateContractFilesPassthrough asserts CreateContractRequest.Files is
+// serialized into the POST /contracts body verbatim (path + content_base64
+// per entry). An empty / nil Files omits the field entirely so wisp reads
+// "no files to write".
+func TestCreateContractFilesPassthrough(t *testing.T) {
+	cases := []struct {
+		name    string
+		files   []ContractFile
+		wantSub string // substring that must appear, "" means files must be absent
+		absent  bool
+	}{
+		{
+			name:    "present",
+			files:   []ContractFile{{Path: "/etc/x", ContentBase64: "aGk="}, {Path: "/var/y", ContentBase64: "eWVw"}},
+			wantSub: `"files":[{"path":"/etc/x","content_base64":"aGk="},{"path":"/var/y","content_base64":"eWVw"}]`,
+		},
+		{name: "nil", files: nil, absent: true},
+		{name: "empty", files: []ContractFile{}, absent: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				gotBody = string(b)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"contract_id":"c1","token":"ct1","status":"ready"}`))
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, "app-token", srv.Client())
+			if _, err := c.CreateContract(context.Background(), CreateContractRequest{
+				Image: "ubuntu:24.04",
+				Files: tc.files,
+			}); err != nil {
+				t.Fatalf("CreateContract: %v", err)
+			}
+			if tc.absent {
+				if contains(gotBody, `"files"`) {
+					t.Fatalf("files should be omitted\n got: %s", gotBody)
+				}
+				return
+			}
+			if !contains(gotBody, tc.wantSub) {
+				t.Fatalf("body missing %s\n got: %s", tc.wantSub, gotBody)
+			}
+		})
+	}
+}
+
 func TestListContractsAPIError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"nope"}`, http.StatusUnauthorized)

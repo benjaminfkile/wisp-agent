@@ -40,6 +40,10 @@ const (
 	TypeShellOpened = "shell.opened"
 	TypeShellResize = "shell.resize"
 
+	TypeFileRead   = "file.read"
+	TypeFileOpened = "file.opened"
+	TypeFileEof    = "file.eof"
+
 	TypeStreamCredit = "stream.credit"
 	TypeStreamClose  = "stream.close"
 	TypeStreamClosed = "stream.closed"
