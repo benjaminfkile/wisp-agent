@@ -132,6 +132,49 @@ func TestLeaseCreateRoundTrip(t *testing.T) {
 	}
 }
 
+// TestLeaseCreateFiles verifies the optional files array decodes when present
+// and is omitted from the encoding when empty/nil, keeping the wire
+// byte-compatible with older manager versions that never send files.
+func TestLeaseCreateFiles(t *testing.T) {
+	raw := `{"t":"lease.create","rid":13,"leaseId":"l1","files":[` +
+		`{"path":"/etc/hello","content_base64":"aGVsbG8="},` +
+		`{"path":"/var/config.json","content_base64":"e30="}]}`
+	var lc LeaseCreate
+	if err := json.Unmarshal([]byte(raw), &lc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(lc.Files) != 2 {
+		t.Fatalf("files decoded wrong: %+v", lc.Files)
+	}
+	if lc.Files[0].Path != "/etc/hello" || lc.Files[0].ContentBase64 != "aGVsbG8=" {
+		t.Fatalf("files[0] = %+v", lc.Files[0])
+	}
+	if lc.Files[1].Path != "/var/config.json" || lc.Files[1].ContentBase64 != "e30=" {
+		t.Fatalf("files[1] = %+v", lc.Files[1])
+	}
+
+	// Re-encoding carries the array back out with wisp-shaped keys.
+	b, err := json.Marshal(lc)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(b), `"files":[`) {
+		t.Fatalf("files not re-encoded: %s", b)
+	}
+	if !strings.Contains(string(b), `"content_base64":"aGVsbG8="`) {
+		t.Fatalf("file content_base64 key missing: %s", b)
+	}
+
+	// omitempty: an empty/nil files is dropped from the wire form.
+	b, err = json.Marshal(LeaseCreate{Envelope: Envelope{Type: TypeLeaseCreate}, LeaseID: "l1"})
+	if err != nil {
+		t.Fatalf("marshal empty: %v", err)
+	}
+	if strings.Contains(string(b), `"files"`) {
+		t.Fatalf("empty files should be omitted: %s", b)
+	}
+}
+
 // TestLeaseCreateEnv verifies the optional env map decodes when present and is
 // omitted from the encoding when empty.
 func TestLeaseCreateEnv(t *testing.T) {

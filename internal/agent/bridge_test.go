@@ -551,6 +551,60 @@ func TestBridgeLeaseCreateAtCapacity(t *testing.T) {
 	}
 }
 
+// TestBridgeLeaseCreateForwardsFiles asserts the OPTIONAL files array on
+// lease.create is forwarded verbatim into wisp's POST /contracts body, so
+// wisp can write them into the container before userdata runs. The agent
+// enforces no caps here; wisp validates and rejects on violation.
+func TestBridgeLeaseCreateForwardsFiles(t *testing.T) {
+	cases := []struct {
+		name    string
+		files   []tunnel.LeaseFile
+		wantSub string
+		absent  bool
+	}{
+		{
+			name: "present",
+			files: []tunnel.LeaseFile{
+				{Path: "/etc/hello", ContentBase64: "aGVsbG8="},
+				{Path: "/var/data.json", ContentBase64: "e30="},
+			},
+			wantSub: `"files":[{"path":"/etc/hello","content_base64":"aGVsbG8="},{"path":"/var/data.json","content_base64":"e30="}]`,
+		},
+		{name: "absent-nil", files: nil, absent: true},
+		{name: "absent-empty", files: []tunnel.LeaseFile{}, absent: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := &fakeWisp{}
+			b, srv := newTestBridge(t, fw)
+			defer srv.Close()
+
+			sender := newCaptureSender()
+			env, raw := mustRaw(t, tunnel.LeaseCreate{
+				Envelope: tunnel.Envelope{Type: tunnel.TypeLeaseCreate, Rid: 1},
+				LeaseID:  "l1",
+				Image:    "ubuntu:24.04",
+				Files:    tc.files,
+			})
+			b.HandleControl(sender, env, raw)
+			sender.waitFor(t, 2)
+
+			fw.mu.Lock()
+			body := fw.createBody
+			fw.mu.Unlock()
+			if tc.absent {
+				if strings.Contains(body, `"files"`) {
+					t.Fatalf("files must be omitted when empty/nil\n got: %s", body)
+				}
+				return
+			}
+			if !strings.Contains(body, tc.wantSub) {
+				t.Fatalf("CreateContract body missing forwarded files\n want: %s\n got: %s", tc.wantSub, body)
+			}
+		})
+	}
+}
+
 // TestBridgeLeaseCreateForwardsExternalID asserts that lease.create passes the
 // Wisper lease id down to wisp as external_id, so wisp can tag the container
 // and hand it back on GET /contracts for the agent to re-adopt after a restart.
